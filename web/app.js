@@ -1,4 +1,4 @@
-// ZeroCAD — редактор целиком: ядро геометрии, команды и интерфейс.
+// GraviCAD — редактор целиком: ядро геометрии, команды и интерфейс.
 // Один и тот же файл работает со страницы Rust-сервера и как расширение
 // браузера (Manifest V3): поэтому он отдельный, а не инлайн в index.html.
 
@@ -924,7 +924,8 @@ function rememberSurf(S){
   const close = (a, b) => Math.abs(a - b) < 1e-6;
   const round = S.k === 'cyl' || S.k === 'cone';
   if(!curvedSurfs.some(o => o.k === S.k && close(o.r, S.r) && near(o.c, S.c) && (!S.e || near(o.e, S.e))
-       && (!round || (close(o.t0, S.t0) && close(o.t1, S.t1))) && (S.k !== 'cone' || close(o.r2, S.r2))))
+       && (!round || (close(o.t0, S.t0) && close(o.t1, S.t1))) && (S.k !== 'cone' || close(o.r2, S.r2))
+       && (S.k !== 'tor' || (close(o.R, S.R) && close(o.h, S.h)))))
     curvedSurfs.push(S);
 }
 // круглые грани тела вращения — по участкам профиля (радиус, высота вдоль
@@ -1003,8 +1004,14 @@ function roundFacesList(){
       e.axis = r3(S.e, 4);
       e.length = +(tmax - tmin).toFixed(3);
     } else {
-      e.center = r3(S.c, 3);
-      if(S.k === 'tor') e.axis = r3(S.e, 4);
+      // у тора — центр трубки: c сдвинут по оси на h
+      e.center = S.k === 'tor' ? r3([S.c[0] + S.e[0]*S.h, S.c[1] + S.e[1]*S.h, S.c[2] + S.e[2]*S.h], 3) : r3(S.c, 3);
+      if(S.k === 'tor'){
+        e.axis = r3(S.e, 4);
+        // скругление: радиус трубки и диаметр её средней окружности
+        e.fillet_radius = +S.r.toFixed(3);
+        e.ring_diameter = +(2 * S.R).toFixed(3);
+      }
     }
     e.triangles = cnt;
     out.push(e);
@@ -3828,6 +3835,17 @@ function bodyTrisOf(comp, tri){
   return out;
 }
 function bodyCount(comp){ return new Set(comp).size; }
+// Зеркало по осевой плоскости — смещение до 0.0005 мм (perMm = 2000): 2c
+// кратно 0.001, и точки сетки отражаются точно в точки сетки (иначе
+// округление делало из прямой зигзаг, и булева выворачивала иглы). Срез —
+// до 0.001 мм (perMm = 1000): грань среза ложится на сетку модели, иначе
+// зеркало потом округляло её отражение мимо неё и давало плёнку (бит в бит
+// с snap_axis_plane)
+function snapAxisPlane(P, n, perMm){
+  const p = [P.x, P.y, P.z], m = [n.x, n.y, n.z];
+  for(let k=0;k<3;k++) if(m[(k+1)%3] === 0 && m[(k+2)%3] === 0 && m[k] !== 0) p[k] = Math.round(p[k] * perMm) / perMm;
+  return new THREE.Vector3(p[0], p[1], p[2]);
+}
 function mirrorMatrix(P, n){
   const u = n.clone().normalize(), d = 2 * u.dot(P);
   return new THREE.Matrix4().set(
@@ -3873,8 +3891,28 @@ function bodyBox(pos, tris){
 // оставляла двойные грани и щели (plate: 20 открытых рёбер)
 function bodyTrisTransformed(pos, tris, M){
   const flip = M.determinant() < 0, q3 = x => Math.fround(Math.round(x*1000) / 1000), v = new THREE.Vector3(), out = [];
+  // грань на плоскости зеркала (все три вершины сдвигаются отражением меньше
+  // чем на 0.01 мм) остаётся где была — отражение ложится на неё вершина в
+  // вершину, и булева склеивает; иначе округлённые вершины грани отражались
+  // мимо себя на 1…2 мкм и давали плёнку (бит в бит с doc.rs, заход 70)
+  const fixed = new Set(), key = (a, o) => (a[o] + 0) + ',' + (a[o+1] + 0) + ',' + (a[o+2] + 0);
+  if(flip) for(const t of tris){
+    let on = true;
+    for(let k=0;k<3 && on;k++){
+      const o = t*9 + k*3;
+      v.fromArray(pos, o).applyMatrix4(M);
+      const dx = v.x - pos[o], dy = v.y - pos[o+1], dz = v.z - pos[o+2];
+      on = dx*dx + dy*dy + dz*dz < 1e-4;
+    }
+    if(on) for(let k=0;k<3;k++) fixed.add(key(pos, t*9 + k*3));
+  }
   for(const t of tris){
-    const p = [0, 1, 2].map(k => { v.fromArray(pos, t*9 + k*3).applyMatrix4(M); return new THREE.Vector3(q3(v.x), q3(v.y), q3(v.z)); });
+    const p = [0, 1, 2].map(k => {
+      const o = t*9 + k*3;
+      if(fixed.has(key(pos, o))) return new THREE.Vector3(pos[o], pos[o+1], pos[o+2]);
+      v.fromArray(pos, o).applyMatrix4(M);
+      return new THREE.Vector3(q3(v.x), q3(v.y), q3(v.z));
+    });
     out.push(flip ? [p[0], p[2], p[1]] : p);
   }
   return out;
@@ -4083,8 +4121,26 @@ function applyBodyTransform(tris, mats, keep){
     }
     setMeshFromArray(m2);
   }
-  const plain = finishTail(), ps = score();
-  setMeshFromArray(healed && (hs[0] < ps[0] || (hs[0] === ps[0] && hs[1] < ps[1])) ? healed : plain);
+  // третий хвост — сшивка Т-стыков: поворот на 180° свёл округлением две
+  // вершины булевой в 0.7 мкм друг от друга в одну точку, и осталось
+  // длинное ребро против трёх коротких на той же прямой (final --seed 13
+  // --first 8; healAll делала из 4 открытых 67)
+  // — только когда два прежних хвоста оставили тело порванным (иначе он
+  // выигрывал на загибах там, где всё и так цело, и стоил секунды)
+  const less = (a, b) => a[0] < b[0] || (a[0] === b[0] && a[1] < b[1]);
+  let best = finishTail(), bs = score();
+  if(healed && less(hs, bs)){ best = healed; bs = hs; }
+  // поверх лучшего, уже вычищенного хвоста: второй tidyAfterBool на FINAL — секунды
+  setMeshFromArray(best.slice());
+  if(bs[0] > 0 && openEdgeCount() > 0){
+    healTJLoop(42); cleanupMesh();
+    const t = mesh.geometry.attributes.position.array;
+    if(!(t.length === best.length && t.every((x, i) => x === best[i]))){
+      const ts = score();
+      if(less(ts, bs)){ best = t.slice(); bs = ts; }
+    }
+  }
+  setMeshFromArray(best);
   // загибы, которых до команды не было (поворот на произвольный угол
   // выворачивает щепку округлением), — та же лестница, что у импорта и
   // выдавливания (бит в бит с applyBodyTransform в doc.rs)
@@ -5196,7 +5252,45 @@ async function applyProfileSolid(tris, op, consume){
     undo(true);
     throw new Error(op === 'cut' ? 'nothing to cut — the solid is outside the body' : 'nothing to add — the body is already there');
   }
+  if(op !== 'new' && !(consume && consume.length)) r = await nudgeSolid(tris, op, r);
   return r;
+}
+// Стенка тела из профиля легла на грань тела почти вплотную (квадрат,
+// заметённый вдоль грани цилиндра, параллелен ей в 0.5 мкм): булева
+// оставляет вперемешку куски обеих граней — загиб, которого не берёт
+// лечилка. Как у зеркала: инструмент сдвигается на 0.001 мм по нормали
+// первого загнутого треугольника (в обе стороны, нормаль округлена до
+// 1e-6), булева повторяется. Берётся, только если загибов меньше, а дыр
+// не больше (бит в бит с nudge_solid в doc.rs)
+async function nudgeSolid(tris, op, r){
+  const cur = () => mesh.geometry.attributes.position.array;
+  const f1 = foldKinds(cur())[0], s0 = undoStack[undoStack.length - 1];
+  if(!(f1 > 0 && s0 && f1 > foldKinds(s0.pos)[0])) return r;
+  const t = foldTris(cur()).indexOf(true);
+  if(t < 0) return r;
+  const n = triNormalAt(t), q = x => Math.round(x * 1e6) / 1e6;
+  const nx = q(n.x), ny = q(n.y), nz = q(n.z);
+  const bad = () => openEdgeCount() + nonManifoldEdgeCount();
+  const bad1 = bad();
+  let best = {f: f1, snap: takeSnapshot(), r, lb: lastBoolPath};
+  for(const sg of [1, -1]){
+    undo(true); undoPushes--;
+    const s = new THREE.Vector3(sg * 0.001 * nx, sg * 0.001 * ny, sg * 0.001 * nz);
+    const moved = tris.map(tr => tr.map(v => v.clone().add(s)));
+    let r2;
+    try { r2 = await zcApplySolidAsync(moved, op); }
+    catch(e){ undoStack.push(s0); continue; }
+    if(Math.abs(r2.volume_change_mm3) < 1e-3) continue;
+    const f2 = foldKinds(cur())[0];
+    if(f2 < best.f && bad() <= bad1){
+      best = {f: f2, snap: takeSnapshot(), r: r2, lb: lastBoolPath};
+      if(!f2) break;   // вторую сторону не считаем
+    }
+  }
+  undoStack[undoStack.length - 1] = s0;   // тот же снимок: к нему привязана история
+  applySnapshot(best.snap);
+  lastBoolPath = best.lb;
+  return best.r;
 }
 // ---------- G,F — Loft: тело между двумя профилями (Loft во Fusion) ----------
 // Воронки, переходники, горлышки: квадрат снизу, круг сверху. Вершины
@@ -5575,6 +5669,39 @@ function holeThroughDepth(P, n){
   const c = box.getCenter(new THREE.Vector3()), R = box.getSize(new THREE.Vector3()).length() / 2 + 1;
   return Math.max(1, R + c.clone().sub(P).dot(n.clone().negate()) + 1);
 }
+// Глухое отверстие, у которого дно легло бы на обратную сторону стенки
+// (глубина отличается от толщины меньше чем на 0.01 мм), идёт сквозь эту
+// стенку — до середины зазора за ней, но не дальше 0.5 мм: иначе от дна
+// оставалась плёнка нулевой толщины (бит в бит с hole_wall_depth в doc.rs).
+// Луч — та же арифметика, что Ray.intersectTriangle (ray_tri в face.rs)
+function holeWallDepth(P, n, depth){
+  const pos = mesh.geometry.attributes.position.array;
+  const dx = -n.x, dy = -n.y, dz = -n.z;
+  const ox = P.x + n.x * -1e-3, oy = P.y + n.y * -1e-3, oz = P.z + n.z * -1e-3;
+  const ts = [];
+  for(let i=0;i<pos.length;i+=9){
+    const ax = pos[i], ay = pos[i+1], az = pos[i+2];
+    const e1x = pos[i+3]-ax, e1y = pos[i+4]-ay, e1z = pos[i+5]-az;
+    const e2x = pos[i+6]-ax, e2y = pos[i+7]-ay, e2z = pos[i+8]-az;
+    const nx = e1y*e2z - e1z*e2y, ny = e1z*e2x - e1x*e2z, nz = e1x*e2y - e1y*e2x;
+    let ddn = dx*nx + dy*ny + dz*nz, sg;
+    if(ddn > 0) sg = 1; else if(ddn < 0){ sg = -1; ddn = -ddn; } else continue;
+    const fx = ox-ax, fy = oy-ay, fz = oz-az;
+    const q = sg * (dx*(fy*e2z - fz*e2y) + dy*(fz*e2x - fx*e2z) + dz*(fx*e2y - fy*e2x));
+    if(q < 0) continue;
+    const l = sg * (dx*(e1y*fz - e1z*fy) + dy*(e1z*fx - e1x*fz) + dz*(e1x*fy - e1y*fx));
+    if(l < 0 || q + l > ddn) continue;
+    const qdn = -sg * (fx*nx + fy*ny + fz*nz);
+    if(qdn < 0) continue;
+    ts.push(qdn / ddn + 1e-3);
+  }
+  if(!ts.length) return depth;
+  ts.sort((a, b) => a - b);
+  const t1 = ts[0];
+  if(Math.abs(depth - t1) >= 0.01) return depth;
+  const t2 = ts.find(t => t > t1 + 1e-6);
+  return t1 + Math.min(t2 === undefined ? 1 : (t2 - t1) / 2, 0.5);
+}
 const holeTool = {
   hud: 'HOLE · click the center on a face (snaps to vertices, midpoints, centers) · Ø, depth and head in the window · M3…M6 — presets · Enter — apply · Esc — back',
   stage: 0, P: null, n: null, ghostG: null, err: '',
@@ -5599,6 +5726,7 @@ const holeTool = {
     const o = this.opts();
     if(!(o.d >= 0.2)) throw new Error('set the hole Ø (at least 0.2 mm)');
     if(!o.through && !(o.depth >= 0.1)) throw new Error('set the depth, or switch Through on');
+    if(!o.through && !o.tip) o.depth = holeWallDepth(this.P, this.n, o.depth);
     return holeCutTris(this.P, this.n, o);
   },
   draw(){
@@ -7429,6 +7557,7 @@ function circlePoints(center, normal, R, n){
   }
   return pts;
 }
+const CIRCLE_SURF_LEN = 1000; // мм в каждую сторону от круга
 function commitCircle(){
   if(!circleCenter || circleR < 0.3) return;
   pushUndo();
@@ -7443,6 +7572,11 @@ function commitCircle(){
     addGuide(a, b, false, cid);
     splitMeshByChord(a, b, 'segment'); // сегмент круга: точно по отрезку, без продлений
   }
+  // стенка будущего выдавливания или выреза этого круга — цилиндр вдоль
+  // нормали в обе стороны; пока стенки нет, на сетке под запись ничего не
+  // ляжет и round_faces её не назовёт. Бит в бит с draw_circle (src/doc.rs)
+  rememberSurf({k: 'cyl', c: [circleCenter.x, circleCenter.y, circleCenter.z], e: [circlePlane.x, circlePlane.y, circlePlane.z],
+                r: R, t0: -CIRCLE_SURF_LEN, t1: CIRCLE_SURF_LEN, sag: R * (1 - Math.cos(Math.PI / pts.length))});
   cleanupMesh(); // врезка оставляет треугольники нулевой площади
   extractEdges();
   killRing(); hidePlaneTargets(); ghost.visible = false;
@@ -7996,18 +8130,32 @@ async function placeTextAt(P, n){
     const above = d > 0 ? d : 1.0;   // гравировка: 1 мм запаса наружу
     const below = d > 0 ? 0.5 : -d;  // выдавливание: врастаем на 0.5 мм
     const letters = buildTextSolid(P, u, v, n, cells, s, above, below);
-    const q = x => Math.round(x*1000)/1000;
     if(d > 0){
-      // выдавить: сначала контур основания врезается в грань — видна
-      // линия соприкосновения буквы с плоскостью (как в SketchUp), и
-      // основание остаётся адресуемой областью; затем добавляется
-      // цельная оболочка буквы, вросшая в тело на 0.5 мм (копланарного
-      // дна нет — нет мерцания; слайсеры такие союзы понимают)
-      const r = await carve();
-      if(!live(r.pos0)) return;
-      const arr = Array.from(r.arr);
-      for(const t of letters) for(const vv of t) arr.push(q(vv.x), q(vv.y), q(vv.z));
-      setMeshFromArray(new Float32Array(arr));
+      // выдавить: буквы, вросшие в тело на 0.5 мм, объединяются с ним
+      // булевой; контур — только линиями (часть записи истории), в сетку
+      // он не врезается: линию основания проводит сама булева, а врезка
+      // клала на грань точки вне сетки 0.001 мм в долях микрона от
+      // округлённых стенок букв. До захода 70 оболочки просто дописывались
+      // в сетку: тело замкнуто, но пересекает само себя, и следующая булева
+      // (зеркало, отверстие) разбивала грани букв с обратным обходом —
+      // плёнка (бит в бит с add_text в doc.rs)
+      for(const [A, B] of outlineSegs()) addGuide(A, B, true);
+      const pos0 = mesh.geometry.attributes.position.array;
+      let arr = null, engine = 'exact';
+      if(geomWorkerReady()){
+        try{ const m = await geomRun('solidBoolMesh', pos0, {tris: letters, op: 'join', round: true}); arr = m.arr; engine = m.engine || 'exact'; }
+        catch(err){ if(!err.workerDown) throw err; }
+      }
+      if(!live(pos0)) return;
+      if(!arr){
+        // на странице, но как поток: на копии, модель — прежняя до ответа
+        setMeshFromArray(pos0.slice());
+        arr = solidBoolMesh(mesh.geometry.attributes.position.array, letters, 'join', true);
+        engine = geomLastEngine;
+        setMeshFromArray(pos0);
+      }
+      lastBoolPath = engine;
+      setMeshFromArray(arr);
     } else {
       // вдавить: одно честное вычитание, как commitPocketCSG
       const pos0 = mesh.geometry.attributes.position.array;
@@ -10596,21 +10744,57 @@ function commitExtrudeRun(){
     const before = mesh.geometry.attributes.position.array.slice();
     const snap = undoStack[undoStack.length-1];
     try{
-      const prism = buildPatchPrism(snap.pos, patchTris, n, applied);
-      const body = [];
+      // Дно кармана: стенки призмы ложились ровно на стенки кармана, и
+      // булева оставляла плёнку (загибы, final --seed 2 --first 6 и 8). До
+      // верха стенок призма заходит в них на 0.01 мм, выше — обычная: иначе
+      // над стенкой уступ в 0.01 мм (бит в бит с extrude_face в doc.rs)
+      const wall = patchWallWiden(snap.pos, patchTris, n, 0.01);
+      let stages = [buildPatchPrism(snap.pos, patchTris, n, applied)];
+      if(wall.size){
+        // уровень верха стенок; дно чуть неплоское (вершины разнятся на
+        // 0.013 мм у FINAL), поэтому граница ступеней — плоскость dot(p, n) = top
+        const top = patchWallTop(snap.pos, patchTris, n);
+        let fl = -Infinity, hs = 0, ar = 0;
+        const sp = snap.pos;
+        for(const t of patchTris){
+          const o = t*9;
+          const p0 = [sp[o], sp[o+1], sp[o+2]], p1 = [sp[o+3], sp[o+4], sp[o+5]], p2 = [sp[o+6], sp[o+7], sp[o+8]];
+          const dn = p => n.x*p[0] + n.y*p[1] + n.z*p[2];
+          for(const p of [p0, p1, p2]){ const h = dn(p); fl = h > fl ? h : fl; }
+          const u = [p1[0]-p0[0], p1[1]-p0[1], p1[2]-p0[2]], w = [p2[0]-p0[0], p2[1]-p0[1], p2[2]-p0[2]];
+          const c = [u[1]*w[2]-u[2]*w[1], u[2]*w[0]-u[0]*w[2], u[0]*w[1]-u[1]*w[0]];
+          const a2 = Math.sqrt(c[0]*c[0] + c[1]*c[1] + c[2]*c[2]);
+          hs += a2 * (dn(p0) + dn(p1) + dn(p2)) / 3;
+          ar += a2;
+        }
+        const mid = ar > 0 ? hs / ar : fl;
+        if(top !== null && top < fl + applied - 1e-6){
+          if(top > fl + 0.05)
+            stages = [buildPatchPrismRange(snap.pos, patchTris, n, 0, {at: top}, wall),
+                      buildPatchPrismRange(snap.pos, patchTris, n, {at: top}, {at: mid + applied})];
+        }else stages = [buildPatchPrismRange(snap.pos, patchTris, n, 0, applied, wall)];
+      }
+      let body = [];
       for(let i=0;i<snap.pos.length;i+=9)
         body.push([new THREE.Vector3(snap.pos[i],snap.pos[i+1],snap.pos[i+2]),
                    new THREE.Vector3(snap.pos[i+3],snap.pos[i+4],snap.pos[i+5]),
                    new THREE.Vector3(snap.pos[i+6],snap.pos[i+7],snap.pos[i+8])]);
-      const res = bigMesh ? exactBool(body, prism, 'union', true) : csgUnion(body, prism, true);
-      if(!res) throw new Error('exact union failed on a large mesh');
       const q = x => Math.round(x*1000)/1000;
-      const arr = [];
-      for(const t of res){
-        const ar = new THREE.Vector3().subVectors(t[1],t[0])
-          .cross(new THREE.Vector3().subVectors(t[2],t[0])).length();
-        if(ar < 1e-6) continue;
-        for(const vv of t) arr.push(q(vv.x), q(vv.y), q(vv.z));
+      let arr = [];
+      for(const prism of stages){
+        const res = bigMesh ? exactBool(body, prism, 'union', true) : csgUnion(body, prism, true);
+        if(!res) throw new Error('exact union failed on a large mesh');
+        arr = [];
+        for(const t of res){
+          const ar = new THREE.Vector3().subVectors(t[1],t[0])
+            .cross(new THREE.Vector3().subVectors(t[2],t[0])).length();
+          if(ar < 1e-6) continue;
+          for(const vv of t) arr.push(q(vv.x), q(vv.y), q(vv.z));
+        }
+        const f = new Float32Array(arr);
+        body = [];
+        for(let i=0;i<f.length;i+=9)
+          body.push([new THREE.Vector3(f[i],f[i+1],f[i+2]), new THREE.Vector3(f[i+3],f[i+4],f[i+5]), new THREE.Vector3(f[i+6],f[i+7],f[i+8])]);
       }
       setMeshFromArray(new Float32Array(arr));
       healAfterBool();
@@ -10670,8 +10854,52 @@ function buildPatchPrism(pos, trisIdx, n, h){
 // стенки тела, булева не оставляет плёнку нулевой толщины (загибы). Ключ
 // вершины → [dx,dy,dz]; пусто — двигать нечего или треугольник вывернулся.
 // Бит в бит с patch_air_widen (src/face.rs).
-function patchAirWiden(pos, trisIdx, n, eps){
-  const none = new Map(), inPatch = new Set(trisIdx);
+function patchAirWiden(pos, trisIdx, n, eps){ return patchWiden(pos, trisIdx, n, eps, false); }
+// patchWallWiden: то же, но сдвиг туда, где за ребром контура стенка вверх
+// (дно кармана): призма выдавливания заходит в стенки на eps, а не ложится
+// на них плёнкой
+function patchWallWiden(pos, trisIdx, n, eps){ return patchWiden(pos, trisIdx, n, eps, true); }
+// patchWallTop: докуда по n поднимаются стенки за контуром (дно кармана):
+// луч из стенки чуть за серединой каждого ребра контура со стенкой вверх,
+// наименьший уровень выхода из тела (dot(p, n)); null — таких рёбер нет
+// (бит в бит с patch_wall_top в face.rs)
+function patchWallTop(pos, trisIdx, n){
+  const B = widenEdges(pos, trisIdx, n, true);
+  const dx = n.x, dy = n.y, dz = n.z;
+  let top = null;
+  for(const r of B){
+    if(!r.air) continue;
+    const ox = (r.a[0] + r.b[0]) * 0.5 + r.o[0] * 0.005 + dx * 1e-4;
+    const oy = (r.a[1] + r.b[1]) * 0.5 + r.o[1] * 0.005 + dy * 1e-4;
+    const oz = (r.a[2] + r.b[2]) * 0.5 + r.o[2] * 0.005 + dz * 1e-4;
+    let hit = null;
+    for(let i=0;i<pos.length;i+=9){
+      const ax = pos[i], ay = pos[i+1], az = pos[i+2];
+      const e1x = pos[i+3]-ax, e1y = pos[i+4]-ay, e1z = pos[i+5]-az;
+      const e2x = pos[i+6]-ax, e2y = pos[i+7]-ay, e2z = pos[i+8]-az;
+      const nx = e1y*e2z - e1z*e2y, ny = e1z*e2x - e1x*e2z, nz = e1x*e2y - e1y*e2x;
+      let ddn = dx*nx + dy*ny + dz*nz, sg;
+      if(ddn > 0) sg = 1; else if(ddn < 0){ sg = -1; ddn = -ddn; } else continue;
+      const fx = ox-ax, fy = oy-ay, fz = oz-az;
+      const q = sg * (dx*(fy*e2z - fz*e2y) + dy*(fz*e2x - fx*e2z) + dz*(fx*e2y - fy*e2x));
+      if(q < 0) continue;
+      const l = sg * (dx*(e1y*fz - e1z*fy) + dy*(e1z*fx - e1x*fz) + dz*(e1x*fy - e1y*fx));
+      if(l < 0 || q + l > ddn) continue;
+      const qdn = -sg * (fx*nx + fy*ny + fz*nz);
+      if(qdn < 0) continue;
+      const d = qdn / ddn;
+      if(d > 0 && (hit === null || d < hit)) hit = d;
+    }
+    if(hit !== null){
+      const h = (ox*dx + oy*dy + oz*dz) + hit;
+      top = top === null ? h : Math.min(top, h);
+    }
+  }
+  return top;
+}
+// рёбра контура области, наружу от каждого (o) и «за ним воздух» (или стенка вверх)
+function widenEdges(pos, trisIdx, n, wall){
+  const inPatch = new Set(trisIdx);
   const K = o => keyOf(pos[o], pos[o+1], pos[o+2]);
   const P = o => [pos[o], pos[o+1], pos[o+2]];
   const sub = (a,b) => [a[0]-b[0], a[1]-b[1], a[2]-b[2]];
@@ -10691,18 +10919,28 @@ function patchAirWiden(pos, trisIdx, n, eps){
     if(r) r.n++; else cnt.set(ek, {n:1, k1, k2, a:P(o1), b:P(o2)});
   }
   const B = [...cnt.values()].filter(r => r.n === 1);
-  let any = false;
   for(const r of B){
     r.o = unit(cross(sub(r.b, r.a), N));
     const t = dir.get(r.k2+'>'+r.k1);
     r.air = false;
     if(t !== undefined){
       const p0 = P(t*9), p1 = P(t*9+3), p2 = P(t*9+6);
-      r.air = dot(unit(cross(sub(p1,p0), sub(p2,p0))), r.o) > 0.3;
+      const m = dot(unit(cross(sub(p1,p0), sub(p2,p0))), r.o);
+      r.air = wall ? m < -0.3 : m > 0.3;
     }
-    any = any || r.air;
   }
-  if(!any) return none;
+  return B;
+}
+function patchWiden(pos, trisIdx, n, eps, wall){
+  const none = new Map(), N = [n.x, n.y, n.z];
+  const K = o => keyOf(pos[o], pos[o+1], pos[o+2]);
+  const P = o => [pos[o], pos[o+1], pos[o+2]];
+  const sub = (a,b) => [a[0]-b[0], a[1]-b[1], a[2]-b[2]];
+  const cross = (a,b) => [a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0]];
+  const dot = (a,b) => a[0]*b[0]+a[1]*b[1]+a[2]*b[2];
+  const unit = v => { const l = Math.sqrt(v[0]*v[0]+v[1]*v[1]+v[2]*v[2]); return l > 0 ? [v[0]/l, v[1]/l, v[2]/l] : [0,0,0]; };
+  const B = widenEdges(pos, trisIdx, n, wall);
+  if(!B.some(r => r.air)) return none;
   const inc = new Map();
   const slot = k => { let v = inc.get(k); if(!v){ v = {ins:[], outs:[]}; inc.set(k, v); } return v; };
   for(const r of B){ slot(r.k2).ins.push(r); slot(r.k1).outs.push(r); }
@@ -10751,8 +10989,10 @@ function buildPatchPrismRange(pos, trisIdx, n, hLow, hHigh, moved){
     if(r) r.n++;
     else cnt.set(ek, {n:1, a:V(o1), b:V(o2)});
   }
-  const lo = v => v.clone().addScaledVector(n, hLow);
-  const up = v => v.clone().addScaledVector(n, hHigh);
+  // высота — отступ по n от вершины или {at: L}: плоскость dot(p, n) = L
+  const lv = (v, h) => typeof h === 'number' ? v.clone().addScaledVector(n, h) : v.clone().addScaledVector(n, h.at - v.dot(n));
+  const lo = v => lv(v, hLow);
+  const up = v => lv(v, hHigh);
   const out = [];
   for(const t of trisIdx){
     const A=V(t*9), B=V(t*9+3), C=V(t*9+6);
@@ -12687,7 +12927,7 @@ const a3v = a => new THREE.Vector3(a[0], a[1], a[2]);
 function setProjectDirty(d){
   projectDirty = d;
   s_file.textContent = projectName + (d ? ' •' : '');
-  document.title = (d ? '• ' : '') + projectName + ' — ZeroCAD';
+  document.title = (d ? '• ' : '') + projectName + ' — GraviCAD';
 }
 function projectData(){
   return {
@@ -12715,8 +12955,8 @@ function projectData(){
   };
 }
 function loadProjectData(d, name){
-  if(!d || d.format !== PROJECT_FORMAT) throw new Error('not a ZeroCAD project');
-  if(d.version > PROJECT_VERSION) throw new Error('project from a newer ZeroCAD');
+  if(!d || d.format !== PROJECT_FORMAT) throw new Error('not a GraviCAD project');
+  if(d.version > PROJECT_VERSION) throw new Error('project from a newer GraviCAD');
   const radio = document.querySelector('input[name=shape][value="' + d.shape + '"]');
   if(radio) radio.checked = true;
   applyShapeUI();
@@ -12907,7 +13147,7 @@ async function saveProject(saveAs){
       if(!projectHandle || saveAs){
         projectHandle = await window.showSaveFilePicker({
           suggestedName: projectName + '.zcad',
-          types: [{description: 'ZeroCAD project', accept: {'application/json': ['.zcad']}}]});
+          types: [{description: 'GraviCAD project', accept: {'application/json': ['.zcad']}}]});
       }
       const wr = await projectHandle.createWritable();
       await wr.write(blob); await wr.close();
@@ -12943,7 +13183,7 @@ const OPEN_EXT = ['.zcad', '.json', '.stl', '.3mf', '.obj', '.glb'];
 async function openFileAny(file, handle){
   const name = file.name || '';
   if(!OPEN_EXT.some(e => name.toLowerCase().endsWith(e))){
-    warnTip('Cannot open ' + name + ': ZeroCAD reads ' + OPEN_EXT.join(', '));
+    warnTip('Cannot open ' + name + ': GraviCAD reads ' + OPEN_EXT.join(', '));
     return;
   }
   closeStartScreen(); // файл выбран — стартовый экран больше не нужен
@@ -13031,8 +13271,8 @@ async function openProject(){
     try{
       const [h] = await window.showOpenFilePicker({
         types: [
-          {description: 'All ZeroCAD can read (zcad, stl, 3mf, obj, glb)', accept: {'application/octet-stream': OPEN_EXT}},
-          {description: 'ZeroCAD project', accept: {'application/json': ['.zcad', '.json']}},
+          {description: 'All GraviCAD can read (zcad, stl, 3mf, obj, glb)', accept: {'application/octet-stream': OPEN_EXT}},
+          {description: 'GraviCAD project', accept: {'application/json': ['.zcad', '.json']}},
           {description: 'STL mesh', accept: {'model/stl': ['.stl']}},
           {description: '3MF model', accept: {'model/3mf': ['.3mf']}},
           {description: 'OBJ mesh', accept: {'model/obj': ['.obj']}},
@@ -13161,7 +13401,7 @@ function buildSTL(){
 }
 function buildOBJ(){
   const {verts, tris} = indexedMesh();
-  const out = ['# ZeroCAD ' + window.ZC_BUILD + ' — units: millimetres, Z up', 'o ' + projectName];
+  const out = ['# GraviCAD ' + window.ZC_BUILD + ' — units: millimetres, Z up', 'o ' + projectName];
   for(const v of verts) out.push('v ' + v[0].toFixed(4) + ' ' + v[1].toFixed(4) + ' ' + v[2].toFixed(4));
   for(const t of tris) out.push('f ' + (t[0]+1) + ' ' + (t[1]+1) + ' ' + (t[2]+1));
   return out.join('\n') + '\n';
@@ -13211,9 +13451,9 @@ function makeZipStore(files){ // [{name, data: Uint8Array}]
   for(const u of all){ out.set(u, o); o += u.length; }
   return out;
 }
-// Внутрь кладётся и весь проект ZeroCAD (Metadata/zerocad.zcad — линии,
+// Внутрь кладётся и весь проект GraviCAD (Metadata/zerocad.zcad — линии,
 // точки, жёсткие рёбра, параметры): слайсеры незнакомую часть пакета
-// пропускают, а ZeroCAD, открывая такой 3MF, восстанавливает модель целиком
+// пропускают, а GraviCAD, открывая такой 3MF, восстанавливает модель целиком
 const ZCAD_IN_3MF = 'Metadata/zerocad.zcad';
 // покраска треугольника целиком (TriangleSelector PrusaSlicer/Bambu): состояние
 // s < 3 — полубайт s<<2 («4» — филамент 1, «8» — 2), s ≥ 3 — «C» и (s−3),
@@ -13242,7 +13482,7 @@ function build3MF(){
   let x = '<?xml version="1.0" encoding="UTF-8"?>\n' +
     '<model unit="millimeter" xml:lang="en-US" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02"' +
       ' xmlns:slic3rpe="http://schemas.slic3r.org/3mf/2017/06">\n' +
-    '<metadata name="Application">ZeroCAD ' + window.ZC_BUILD + '</metadata>\n' +
+    '<metadata name="Application">GraviCAD ' + window.ZC_BUILD + '</metadata>\n' +
     '<resources><object id="1" type="model">' + mesh3MFXml(mesh.geometry.attributes.position.array, t => st ? st[t] : 0) + '</object>';
   sideObjects.forEach((o, i) => {
     x += '\n<object id="' + (i + 2) + '" name="' + xmlAttr(o.name) + '" type="model">' + mesh3MFXml(o.pos, () => o.f) + '</object>';
@@ -13456,15 +13696,15 @@ function buildSTEP(){
   add("SHAPE_DEFINITION_REPRESENTATION(#" + pds + ",#" + rep + ")");
   const stamp = new Date().toISOString().slice(0, 19);
   return ['ISO-10303-21;', 'HEADER;',
-    "FILE_DESCRIPTION(('ZeroCAD faceted solid'),'2;1');",
-    "FILE_NAME('" + nm + ".step','" + stamp + "',(''),(''),'ZeroCAD " + esc(String(window.ZC_BUILD)) + "','ZeroCAD','');",
+    "FILE_DESCRIPTION(('GraviCAD faceted solid'),'2;1');",
+    "FILE_NAME('" + nm + ".step','" + stamp + "',(''),(''),'GraviCAD " + esc(String(window.ZC_BUILD)) + "','GraviCAD','');",
     "FILE_SCHEMA(('AUTOMOTIVE_DESIGN { 1 0 10303 214 1 1 1 1 }'));",
     'ENDSEC;', 'DATA;', ...L, 'ENDSEC;', 'END-ISO-10303-21;', ''].join('\n');
 }
 // Все форматы, в которые программа пишет, — одним списком: кнопки Export и
 // окно Ctrl+Shift+S берут его отсюда
 const SAVE_FORMATS = [
-  {kind: 'zcad', ext: '.zcad', mime: 'application/json', desc: 'ZeroCAD project (.zcad)'},
+  {kind: 'zcad', ext: '.zcad', mime: 'application/json', desc: 'GraviCAD project (.zcad)'},
   {kind: '3mf', ext: '.3mf', mime: 'model/3mf', desc: '3MF — slicers, with colours and the project inside'},
   {kind: 'stl', ext: '.stl', mime: 'model/stl', desc: 'STL — binary, millimetres'},
   {kind: 'step', ext: '.step', mime: 'application/step', desc: 'STEP — faceted solid'},
@@ -15800,7 +16040,7 @@ if(!HAS_SERVER){ // расширение или файл: csgrs живёт то�
   const csg = document.querySelector('input[name=engine][value=csg]');
   csg.disabled = true;
   csg.parentElement.style.opacity = '.45';
-  csg.parentElement.title = 'Needs the ZeroCAD server';
+  csg.parentElement.title = 'Needs the GraviCAD server';
 }
 // у каждой фигуры своя стартовая конфигурация: куб — заготовка 40 мм,
 // колесо — рабочая шестерёнка дозатора
@@ -16045,7 +16285,7 @@ function updateVcArrows(){
 }
 
 // ---------- стартовый экран (Welcome в SketchUp, заставка Blender) ----------
-// Вся страница — одна 3D-сцена: название ZEROCAD объёмными буквами нашим
+// Вся страница — одна 3D-сцена: название GRAVICAD объёмными буквами нашим
 // пиксельным шрифтом и тем же построителем, что у 3D Text (buildTextSolid),
 // ставится над карточками и вписывается в окно с запасом на покачивание.
 // Если долго ничего не трогать — пасхалка CAD INVADERS (attract mode, как
@@ -16091,7 +16331,7 @@ function startTitleScene(){
     g.userData.w = w;
     return g;
   };
-  const title = textGroup('ZEROCAD', 1.6, 0xff8a3d);
+  const title = textGroup('GRAVICAD', 1.6, 0xff8a3d);
   scn.add(title);
 
   // ---- CAD INVADERS ----
@@ -16269,7 +16509,7 @@ function startTitleScene(){
     const pad = n => String(n).padStart(4, '0');
     hudScore.textContent = G.mode === 'attract' ? 'HI ' + pad(hi)
       : 'SCORE ' + pad(G.score) + '    LIVES ' + '♥'.repeat(Math.max(0, G.lives)) + '    HI ' + pad(Math.max(hi, G.score));
-    hudMsg.innerHTML = G.mode === 'attract' ? '<b>Space</b> — play · <b>Esc</b> — back to ZeroCAD'
+    hudMsg.innerHTML = G.mode === 'attract' ? '<b>Space</b> — play · <b>Esc</b> — back to GraviCAD'
       : G.mode === 'over' ? 'Game over · <b>Space</b> — again · <b>Esc</b> — back'
       : '<b>L P C R E 0</b> — press: become the tool, release: fire · <b>G</b> then <b>A M T V Y</b> — chords · <b>Ctrl</b> + E — cut · <b>← →</b> — move · <b>Esc</b> — back';
   }
@@ -18597,6 +18837,55 @@ function zcCutThrough(tri){
 // полоса для фаски, segs для скругления, сшитые «молнией» с точками
 // врезки. Остальная грань не двигается — тонкие треугольники у отверстий не
 // выворачиваются; внутренние контуры не трогаются
+// Круглые кромки грани до bevel_outline: тор скругления или конус фаски по
+// записанным цилиндрам, чья окружность лежит на краю грани. Бит в бит с
+// outline_round_surfs (src/doc.rs) — там подробности
+function zcOutlineRoundSurfs(tri, size, segs){
+  const pos = mesh.geometry.attributes.position.array;
+  const n = triNormalAt(tri).clone().normalize();
+  const patch = facePatchAt(tri).tris;
+  const vtx = (u, j) => [pos[u*9+j*3], pos[u*9+j*3+1], pos[u*9+j*3+2]];
+  const p0 = vtx(tri, 0);
+  const dot = (a, b) => a[0]*b[0] + a[1]*b[1] + a[2]*b[2];
+  const sub = (a, b) => [a[0]-b[0], a[1]-b[1], a[2]-b[2]];
+  const out = [];
+  for(const S of curvedSurfs){
+    if(S.k !== 'cyl') continue;
+    const c = S.c, e = S.e, r = S.r, sag = S.sag;
+    const en = dot(e, [n.x, n.y, n.z]);
+    if(Math.abs(en) < 1 - 1e-9) continue;
+    const tp = dot(sub(p0, c), e);
+    if(tp < S.t0 - 1e-6 || tp > S.t1 + 1e-6) continue;
+    const rad = w => { const tt = dot(w, e); return [tt, Math.hypot(w[0] - tt*e[0], w[1] - tt*e[1], w[2] - tt*e[2])]; };
+    let on = 0, inside = 0;
+    for(const u of patch){
+      let k = 0;
+      for(let j=0;j<3;j++){
+        const [tt, rr] = rad(sub(vtx(u, j), c));
+        if(Math.abs(tt - tp) < 0.01 && Math.abs(rr - r) < sag + 0.01) k++;
+      }
+      if(k >= 2){
+        on++;
+        const a = vtx(u, 0), b = vtx(u, 1), cc = vtx(u, 2);
+        const m = [(a[0]+b[0]+cc[0])/3, (a[1]+b[1]+cc[1])/3, (a[2]+b[2]+cc[2])/3];
+        if(rad(sub(m, c))[1] < r) inside++;
+      }
+    }
+    if(on < 3) continue;
+    const side = inside * 2 >= on ? -1 : 1;
+    const cc = [c[0] + e[0]*tp, c[1] + e[1]*tp, c[2] + e[2]*tp];
+    const down = en > 0 ? -1 : 1;
+    if(segs >= 2){
+      const sg = size * (1 - Math.cos(Math.PI / 4 / segs)) * 1.5; // как у тора Ctrl+B
+      out.push({k: 'tor', c: cc, e: e.slice(), R: r + side * size, h: down * size, r: size, sag: sg});
+    } else {
+      const ta = down * size, ra = r, tb = 0, rb = r + side * size;
+      const [t0, r0, t1, r1] = ta < tb ? [ta, ra, tb, rb] : [tb, rb, ta, ra];
+      out.push({k: 'cone', c: cc, e: e.slice(), t0, t1, r: r0, r2: r1, sag});
+    }
+  }
+  return out;
+}
 function zcBevelFaceLoop(tri, size, segs){
   let pos = mesh.geometry.attributes.position.array;
   const n = triNormalAt(tri).clone().normalize();
@@ -18677,6 +18966,9 @@ function zcBevelFaceLoop(tri, size, segs){
   const outlineKeys = new Map(P.map((p, i) => [K(p), i]));
   const inPatch = new Set(patch.tris);
   const depth = new Array(m).fill(0);
+  // ступенька в стенке ниже фаски (дно выемки у края): хирургия вывернула бы
+  // стенку через неё — такой контур делает булева
+  let lowStep = false;
   for(let t=0;t<pos.length/9;t++){
     if(inPatch.has(t)) continue;
     let hit = -1;
@@ -18691,10 +18983,12 @@ function zcBevelFaceLoop(tri, size, segs){
       for(let jj=0;jj<3;jj++){
         const dd = -new THREE.Vector3().fromArray(pos, t*9+jj*3).sub(P[i]).dot(n);
         if(dd > depth[i]) depth[i] = dd;
+        if(!outlineKeys.has(Kp(pos, t*9+jj*3)) && dd < size + 0.05) lowStep = true;
       }
     }
   }
   if(depth.some(d => d < size + 0.05)) throw new Error('size ' + size + ' mm is taller than the walls along the outline');
+  if(lowStep) throw new Error('a wall along the outline has a step lower than the bevel');
   const v0 = meshVolumeOf(pos);
   pushUndo();
   // 1) врезать контур отступа в грань
@@ -19012,7 +19306,38 @@ async function zcBevelLoopsCSG(tri, size, segs, which){
 }
 // Реализация команд агента. Схема (описания и параметры) — в tools.js;
 // здесь только `run` и флаг `image`, имена обязаны совпадать.
+// Параметры inspect — бит в бит с inspect_opts (src/doc.rs)
+function zcInspectOpts(a){
+  const num = (k, d) => {
+    if(a[k] == null) return d;
+    if(typeof a[k] !== 'number' || !isFinite(a[k])) throw new Error(k + ' must be a number');
+    return a[k];
+  };
+  const mw = num('min_wall', 0.8), ov = num('max_overhang_deg', 45);
+  if(mw < 0 || mw > 20) throw new Error('min_wall must be 0…20 mm');
+  if(ov < 0 || ov > 90) throw new Error('max_overhang_deg must be 0…90');
+  let bed = [0, 0, 0];
+  if(a.bed != null){
+    if(!Array.isArray(a.bed) || a.bed.length !== 3 || !a.bed.every(v => typeof v === 'number' && v > 0))
+      throw new Error('bed must be [x, y, z] in mm, all > 0');
+    bed = a.bed;
+  }
+  return [mw, ov, bed[0], bed[1], bed[2]];
+}
 const ZC_COMMANDS = {
+  inspect: {
+    // проверка для печати словами — ядро (core/src/inspect.rs), тот же код,
+    // что у документа на сервере
+    async run(a){
+      const o = zcInspectOpts(a || {});
+      await geomCoreLoad();
+      const X = geomCore.exports, pos = mesh.geometry.attributes.position.array;
+      const p = X.zc_in(pos.length);
+      new Float32Array(X.memory.buffer, p, pos.length).set(pos);
+      const n = X.zc_inspect(o[0], o[1], o[2], o[3], o[4]);
+      return JSON.parse(new TextDecoder().decode(new Uint8Array(X.memory.buffer, X.zc_text(), n)));
+    }
+  },
   get_state: {
     run: () => Object.assign(zcSummary(), {round_faces: roundFacesList()})
   },
@@ -19177,7 +19502,7 @@ const ZC_COMMANDS = {
       for(let i=0;i<bin.length;i++) u8[i] = bin.charCodeAt(i);
       let d;
       try{ d = JSON.parse(new TextDecoder().decode(u8)); }
-      catch(_){ throw new Error('not a ZeroCAD project (.zcad is JSON)'); }
+      catch(_){ throw new Error('not a GraviCAD project (.zcad is JSON)'); }
       loadProjectData(d, a.name || 'model.zcad');
       projectHandle = null;
       closeStartScreen();
@@ -19439,7 +19764,10 @@ const ZC_COMMANDS = {
       if(activeTool) setActiveTool(null);
       const which = a.outlines || 'outer';
       if(!['outer', 'holes', 'all'].includes(which)) throw new Error('outlines must be outer, holes or all');
-      return Object.assign({kind: segs === 1 ? 'chamfer' : 'round'}, await bevelFaceOutlines(t, size, segs, which), zcSummary());
+      const rounds = zcOutlineRoundSurfs(t, size, segs);
+      const r = await bevelFaceOutlines(t, size, segs, which);
+      for(const S of rounds) rememberSurf(S);
+      return Object.assign({kind: segs === 1 ? 'chamfer' : 'round'}, r, zcSummary());
     }
   },
   undo: {
@@ -19451,7 +19779,7 @@ const ZC_COMMANDS = {
       const P = zcV3(a.point, 'point'), n = zcV3(a.normal, 'normal');
       if(n.length() < 1e-9) throw new Error('normal must not be zero');
       n.normalize();
-      const dv = applySlice(P, n);
+      const dv = applySlice(snapAxisPlane(P, n, 1000), n);
       return Object.assign({volume_change_mm3: +dv.toFixed(3)}, zcSummary());
     }
   },
@@ -19473,6 +19801,7 @@ const ZC_COMMANDS = {
       if(!(o.d >= 0.2)) throw new Error('diameter must be at least 0.2 mm');
       o.depth = o.through ? holeThroughDepth(P, N) : +a.depth;
       if(!o.through && !(o.depth >= 0.1)) throw new Error('give depth in mm or through: true');
+      if(!o.through && !o.tip) o.depth = holeWallDepth(P, N, o.depth);
       const r = await zcApplySolidAsync(holeCutTris(P, N, o), 'cut');
       if(Math.abs(r.volume_change_mm3) < 1e-3){ undo(true); throw new Error('nothing to drill here — the hole is outside the body'); }
       rememberRevolveSurfs(P, N.clone().normalize(), holeProfileRH(o, 0.1 + (o.through ? 0.4 : 0)),
@@ -19575,6 +19904,16 @@ const ZC_COMMANDS = {
         const j = (i+1) % seg;
         tris.push([P[0], rings[0][j], rings[0][i]]); tris.push([P[n-1], rings[n-1][i], rings[n-1][j]]);
       }
+
+      // круглый прямой участок, у которого оба кольца поперёк него (концы
+      // пути и прямые прогоны) — цилиндр или конус. Бит в бит с add_sweep
+      // (src/doc.rs)
+      for(let k=0;k+1<n;k++){
+        const D = new THREE.Vector3().subVectors(P[k+1], P[k]), L = D.length();
+        D.normalize();
+        if(T[k].distanceTo(D) < 1e-9 && T[k+1].distanceTo(D) < 1e-9 && R[k] === S[k] && R[k+1] === S[k+1])
+          rememberRevolveSurfs(P[k], D, [[R[k], 0], [R[k+1], L]], seg);
+      }
       return zcApplySolidAsync(tris, a.operation || 'join');
     }
   },
@@ -19602,7 +19941,40 @@ const ZC_COMMANDS = {
       if(n.length() < 1e-9) throw new Error('plane_normal must not be zero');
       const mode = a.mode || 'join';
       if(mode !== 'join' && mode !== 'flip') throw new Error('mode must be join or flip');
-      const r = applyBodyTransform(zcBodyAt(a.body_point), [mirrorMatrix(zcV3(a.plane_point, 'plane_point'), n.normalize())], mode === 'join');
+      n.normalize();
+      const tris = zcBodyAt(a.body_point);
+      const P = snapAxisPlane(zcV3(a.plane_point, 'plane_point'), n, 2000);
+      let r = applyBodyTransform(tris, [mirrorMatrix(P, n)], mode === 'join');
+      // Копия легла гранью на грань оригинала (наклонная канавка FINAL):
+      // точки сетки на наклонной плоскости вразброс ±0.5 мкм, булева
+      // оставляет вперемешку куски обеих граней — загибы, которых не берёт
+      // лечилка. Плоскость сдвигается на 0.001 мм по нормали (в обе
+      // стороны), и объединение повторяется. Берётся, только если загибов
+      // меньше, а дыр не больше (бит в бит с mirror_body в doc.rs)
+      if(mode === 'join'){
+        const cur = () => mesh.geometry.attributes.position.array;
+        const f1 = foldKinds(cur())[0], s0 = undoStack[undoStack.length - 1];
+        if(f1 > 0 && s0 && f1 > foldKinds(s0.pos)[0]){
+          const bad = () => openEdgeCount() + nonManifoldEdgeCount();
+          const bad1 = bad();
+          let best = {f: f1, snap: takeSnapshot(), r, lb: lastBoolPath};
+          for(const sg of [1, -1]){
+            undo(true); undoPushes--;
+            const P2 = new THREE.Vector3(P.x + sg * 0.001 * n.x, P.y + sg * 0.001 * n.y, P.z + sg * 0.001 * n.z);
+            let r2;
+            try { r2 = applyBodyTransform(tris, [mirrorMatrix(P2, n)], true); }
+            catch(e){ undoStack.push(s0); continue; }
+            const f2 = foldKinds(cur())[0];
+            if(f2 < best.f && bad() <= bad1){
+              best = {f: f2, snap: takeSnapshot(), r: r2, lb: lastBoolPath};
+              if(!f2) break;   // вторую сторону не считаем
+            }
+          }
+          undoStack[undoStack.length - 1] = s0;   // тот же снимок: к нему привязана история
+          applySnapshot(best.snap);
+          r = best.r; lastBoolPath = best.lb;
+        }
+      }
       return Object.assign({boolean: lastBoolPath || 'none'}, r);
     }
   },
@@ -19992,7 +20364,7 @@ function zcApplyView(a){
 // Шаг, который при повторе не прошёл (его грань уехала, размер не влез),
 // помечается failed и пропускается, остальные идут дальше — как красный
 // узел дерева во Fusion
-const ZC_READONLY = ['get_state', 'get_measurements', 'get_paints', 'screenshot', 'set_view', 'export_stl', 'export_3mf', 'export_glb', 'save_file', 'get_history'];
+const ZC_READONLY = ['get_state', 'inspect', 'get_measurements', 'get_paints', 'screenshot', 'set_view', 'export_stl', 'export_3mf', 'export_glb', 'save_file', 'get_history'];
 const ZC_NO_RECORD = new Set([...ZC_READONLY, 'add_measurement', 'clear_measurements', 'edit_step', 'delete_step', 'undo', 'trace_car', 'trace_reference']);
 let zcHist = [];          // [{command, args, status, change}] | {command: 'base', snap, note}
 let zcHistFp = null;      // отпечаток модели после последнего шага истории
@@ -20171,11 +20543,137 @@ async function zcRun(name, args){
   }
   return res;
 }
+// Выбор граней и рёбер по смыслу — бит в бит с src/select.rs (там же
+// подробности): face "top" | "bottom" | "front" | "back" | "left" | "right"
+// | "+x" … "-z" → point и normal; edges "top_rim" … | "along_x" | "along_y" |
+// "along_z" | "vertical" | "all" → points. В историю (zcRun) уходят слова:
+// edit_step ищет верх заново
+const SEL_COS = 0.99984769515639127; // Math.cos(1°)
+const SEL_FACE_WORDS = 'top, bottom, front, back, left, right, +x, -x, +y, -y, +z, -z';
+const SEL_EDGE_WORDS = 'top_rim, bottom_rim, front_rim, back_rim, left_rim, right_rim, along_x, along_y, along_z, vertical, all';
+function selSide(w){
+  switch(w){
+    case 'top': case '+z': return [0, 0, 1];
+    case 'bottom': case '-z': return [0, 0, -1];
+    case 'right': case '+x': return [1, 0, 0];
+    case 'left': case '-x': return [-1, 0, 0];
+    case 'back': case '+y': return [0, 1, 0];
+    case 'front': case '-y': return [0, -1, 0];
+  }
+  return null;
+}
+const selDot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+// треугольники, смотрящие в сторону ax: [номер, высота центра, |u×v|], и высота самой дальней плоскости
+function selFacing(pos, ax){
+  const out = [];
+  let hmax = -Infinity;
+  for(let t=0;t<pos.length/9|0;t++){
+    const o = t*9, p = i => [pos[o+i*3], pos[o+i*3+1], pos[o+i*3+2]];
+    const a = p(0), b = p(1), c = p(2);
+    const u = [b[0]-a[0], b[1]-a[1], b[2]-a[2]], v = [c[0]-a[0], c[1]-a[1], c[2]-a[2]];
+    const n = [u[1]*v[2]-u[2]*v[1], u[2]*v[0]-u[0]*v[2], u[0]*v[1]-u[1]*v[0]];
+    const l = Math.sqrt(selDot(n, n));
+    if(!(l > 1e-9)) continue;
+    if(selDot(n, ax) / l <= SEL_COS) continue;
+    const h = (selDot(a, ax) + selDot(b, ax) + selDot(c, ax)) / 3;
+    if(h > hmax) hmax = h;
+    out.push([t, h, l]);
+  }
+  return {cand: out, hmax};
+}
+// → {a: аргументы для команды, sel: что выбрано или null}
+function zcSelect(name, a){
+  const given = k => a[k] != null;
+  if(!mesh) return {a, sel: null};
+  const pos = mesh.geometry.attributes.position.array;
+  const p3 = v => v.map(x => +x.toFixed(3));
+  const faceCmd = name === 'extrude_face' || name === 'cut_through' || name === 'paint_face';
+  if(given('face')){
+    if(!faceCmd) throw new Error('face is not supported by ' + name);
+    const w = typeof a.face === 'string' ? a.face : '';
+    const ax = selSide(w);
+    if(!ax) throw new Error('face must be one of ' + SEL_FACE_WORDS);
+    if(given('point') || given('faces')) throw new Error('give either face or point, not both');
+    const {cand, hmax} = selFacing(pos, ax);
+    if(!cand.length) throw new Error('no face of the body looks ' + w);
+    const plane = cand.filter(c => c[1] >= hmax - 1e-3);
+    const nT = pos.length/9|0;
+    const big = new Float64Array(nT), covered = new Uint8Array(nT);
+    for(const c of plane) big[c[0]] = c[2];
+    let regions = 0, best = null;
+    for(const c of plane){
+      if(covered[c[0]]) continue;
+      const tris = facePatchAt(c[0]).tris;
+      regions++;
+      let area = 0, rep = c[0];
+      for(const t of tris){
+        covered[t] = 1;
+        const o = t*9, f = i => pos[o+i];
+        const ux = f(3)-f(0), uy = f(4)-f(1), uz = f(5)-f(2);
+        const vx = f(6)-f(0), vy = f(7)-f(1), vz = f(8)-f(2);
+        area += Math.hypot(uy*vz-uz*vy, uz*vx-ux*vz, ux*vy-uy*vx) / 2;
+        if(big[t] > big[rep] || (big[t] === big[rep] && t < rep)) rep = t;
+      }
+      if(!best || area > best[0]) best = [area, rep];
+    }
+    const [area, t] = best, o = t*9;
+    const pc = i => (pos[o+i] + pos[o+3+i] + pos[o+6+i]) / 3;
+    const point = [pc(0), pc(1), pc(2)];
+    const na = Object.assign({}, a, {point, normal: ax.slice()});
+    return {a: na, sel: {face: w, point: p3(point), normal: ax.slice(), area_mm2: +area.toFixed(3), faces_on_plane: regions}};
+  }
+  if(given('edges')){
+    if(name !== 'bevel_edges') throw new Error('edges is not supported by ' + name);
+    const w = typeof a.edges === 'string' ? a.edges : '';
+    if(given('points')) throw new Error('give either edges or points, not both');
+    let rule;
+    const sd = w.endsWith('_rim') ? selSide(w.slice(0, -4)) : null;
+    if(sd){
+      const {cand, hmax} = selFacing(pos, sd);
+      if(!cand.length) throw new Error('no face of the body looks ' + w.slice(0, -4));
+      rule = {plane: sd, h: hmax};
+    } else if(w === 'along_x') rule = {along: [1, 0, 0]};
+    else if(w === 'along_y') rule = {along: [0, 1, 0]};
+    else if(w === 'along_z' || w === 'vertical') rule = {along: [0, 0, 1]};
+    else if(w === 'all') rule = {};
+    else throw new Error('edges must be one of ' + SEL_EDGE_WORDS);
+    const pts = [], shown = [];
+    for(const ch of chains){
+      if(ch.isGuide || ch.closed || ch.pts.length < 2) continue;
+      const P = ch.pts.map(q => [q.x, q.y, q.z]);
+      const s = P[0], e = P[P.length - 1];
+      const d = [e[0]-s[0], e[1]-s[1], e[2]-s[2]];
+      const l = Math.sqrt(selDot(d, d));
+      if(!(l > 1e-6)) continue;
+      const u = [d[0]/l, d[1]/l, d[2]/l];
+      const straight = P.every(q => {
+        const ww = [q[0]-s[0], q[1]-s[1], q[2]-s[2]];
+        const t = selDot(ww, u);
+        const r = [ww[0]-u[0]*t, ww[1]-u[1]*t, ww[2]-u[2]*t];
+        return selDot(r, r) <= 1e-6;
+      });
+      if(!straight) continue;
+      const ok = rule.plane ? P.every(q => Math.abs(selDot(q, rule.plane) - rule.h) <= 1e-3)
+        : rule.along ? Math.abs(selDot(u, rule.along)) > SEL_COS : true;
+      if(!ok) continue;
+      const m = chainPointAt(ch, ch.total / 2);
+      pts.push([m.x, m.y, m.z]);
+      shown.push(p3([m.x, m.y, m.z]));
+    }
+    if(!pts.length) throw new Error('no straight edge of the body matches edges ' + w);
+    const na = Object.assign({}, a, {points: pts});
+    return {a: na, sel: {edges: w, count: pts.length, points: shown}};
+  }
+  return {a, sel: null};
+}
 // исполнение команды без записи в историю (повтор шагов идёт через неё же)
 async function zcExec(name, a){
   const c = ZC_COMMANDS[name];
   if(!c) throw new Error('unknown command ' + name);
   lastBoolPath = '';
+  // выбор по смыслу — до команды (zcSelect)
+  const pick = zcSelect(name, a);
+  a = pick.a;
   // Тело после команды обязано остаться целым. Открытое или немногообразное
   // ребро — дыра, загиб (плёнка нулевой толщины: два треугольника лежат друг
   // на друге навстречу) — тоже дыра для слайсера. Команды из списков отдавали
@@ -20226,6 +20724,7 @@ async function zcExec(name, a){
   }
   // каким путём прошли булевы инструментов: exact — точный, bsp — запасной
   if(lastBoolPath && res && typeof res === 'object' && !Array.isArray(res)) res.boolean = lastBoolPath;
+  if(pick.sel && res && typeof res === 'object' && !Array.isArray(res)) res.selected = pick.sel;
   return res;
 }
 // Движок булевых: по умолчанию 'boolmesh' — Manifold на Rust внутри ядра
@@ -20408,7 +20907,7 @@ function buildGLB(parts, empties, rootName){
   if(!children.length) throw new Error('nothing to export');
   nodes.push({name: rootName || 'car', children});
   const json = {
-    asset: {version: '2.0', generator: 'ZeroCAD ' + window.ZC_BUILD},
+    asset: {version: '2.0', generator: 'GraviCAD ' + window.ZC_BUILD},
     scene: 0, scenes: [{nodes: [nodes.length - 1]}],
     nodes, meshes, accessors: accs, bufferViews: views,
     materials: [{name: 'default', pbrMetallicRoughness:

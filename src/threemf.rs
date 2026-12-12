@@ -307,7 +307,7 @@ fn parse_model(xml: &str) -> Result<Model, String> {
     Ok(m)
 }
 
-/// Проект ZeroCAD внутри 3MF (Metadata/zerocad.zcad) — текст, если есть
+/// Проект GraviCAD внутри 3MF (Metadata/zerocad.zcad) — текст, если есть
 pub fn read_project(buf: &[u8]) -> Option<String> {
     let zip = zip_entries(buf).ok()?;
     let e = zip.get("metadata/zerocad.zcad")?;
@@ -411,7 +411,7 @@ fn fixed4(x: f32) -> String {
     crate::jsnum::to_fixed(x as f64, 4)
 }
 
-/// 3MF из сетки — как build3MF, без покраски. project — проект ZeroCAD
+/// 3MF из сетки — как build3MF, без покраски. project — проект GraviCAD
 /// (Metadata/zerocad.zcad): вкладка, открывая такой 3MF, восстанавливает
 /// модель целиком
 /// paint — филамент каждого треугольника (paintResolve); с проектом внутри
@@ -480,7 +480,7 @@ pub fn write_with(pos: &[f32], project: Option<&[u8]>, paint: Option<&[u8]>, sid
         xml += " xmlns:slic3rpe=\"http://schemas.slic3r.org/3mf/2017/06\"";
     }
     xml += ">\n";
-    xml += &format!("<metadata name=\"Application\">ZeroCAD {}</metadata>\n", crate::BUILD);
+    xml += &format!("<metadata name=\"Application\">GraviCAD {}</metadata>\n", crate::BUILD);
     xml += "<resources><object id=\"1\" type=\"model\">";
     mesh_xml(&mut xml, pos, &|t| paint.map_or(0, |st| st[t]));
     xml += "</object>";

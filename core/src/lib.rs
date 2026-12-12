@@ -1,4 +1,4 @@
-//! Ядро геометрии ZeroCAD на Rust (этап 2, README «Стратегия: ядро на Rust»).
+//! Ядро геометрии GraviCAD на Rust (этап 2, README «Стратегия: ядро на Rust»).
 //!
 //! Функции повторяют `web/geom.js` бит в бит: те же ключи вершин, тот же
 //! порядок перебора, те же пороги и та же арифметика в f64 (без FMA). Одна
@@ -28,7 +28,7 @@
 //! выбранный движок с запасным `mesh_boolean` (manifold_bool.rs).
 
 mod afterbool;
-pub use afterbool::{bevel_finish, drop_needle_fins, flip_folds, fold_gap, fold_kinds, folded_edge_count, repair_fold_pairs, resolve_degenerate, solid_bool_finish, tidy_after_bool};
+pub use afterbool::{bevel_finish, drop_needle_fins, flip_folds, fold_gap, fold_kinds, fold_tris, folded_edge_count, repair_fold_pairs, resolve_degenerate, solid_bool_finish, tidy_after_bool};
 mod boolean;
 pub mod jsmath;
 pub mod jspow;
@@ -43,15 +43,17 @@ pub use chord::{split_chords, split_mesh_by_chord};
 mod collinear;
 mod cracks;
 pub use cracks::{non_manifold_edge_count, boundary_loops, close_sliver_holes, drop_flap_slivers, heal_all, heal_cracks, open_edge_count, remove_inverted_shells, weld_open_vertices};
-pub use collinear::{collapse_collinear_vertices, weld_vertices, Protect};
+pub use collinear::{collapse_collinear_vertices, weld_fold_vertices, weld_vertices, Protect};
 mod coplanar;
 pub use coplanar::heal_coplanar_overlaps;
 mod retile;
-pub use retile::retile_folds;
+pub use retile::{retile_folds, retile_folds_local};
 mod slivers;
+mod inspect;
+pub use inspect::{inspect, InspectOpts};
 mod text;
 pub use text::text_carve;
-pub use slivers::{collapse_short_edges, flip_needles, tidy_slivers, weld_tiny_edges, Lock};
+pub use slivers::{collapse_short_edges, flip_fold_needles, flip_needles, tidy_slivers, weld_tiny_edges, Lock};
 
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
@@ -1140,6 +1142,26 @@ mod ffi {
             b.resize(len, 0.0);
             b.as_mut_ptr()
         })
+    }
+
+    thread_local! {
+        static TEXT: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    }
+    // проверка для печати (inspect.rs): ответ — JSON строкой в TEXT, длина в
+    // байтах; bed ≤ 0 — стол не задан
+    #[unsafe(no_mangle)]
+    pub extern "C" fn zc_inspect(min_wall: f64, overhang: f64, bx: f64, by: f64, bz: f64) -> usize {
+        let o = super::InspectOpts { min_wall, max_overhang_deg: overhang, bed: if bx > 0.0 { Some([bx, by, bz]) } else { None } };
+        let s = IN.with(|b| super::inspect(&b.borrow(), &o));
+        TEXT.with(|t| {
+            let mut t = t.borrow_mut();
+            *t = s.into_bytes();
+            t.len()
+        })
+    }
+    #[unsafe(no_mangle)]
+    pub extern "C" fn zc_text() -> *const u8 {
+        TEXT.with(|t| t.borrow().as_ptr())
     }
 
     #[unsafe(no_mangle)]

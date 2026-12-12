@@ -57,10 +57,10 @@ fn embed_icon(build: &str) {
         "1 ICON \"{ico}\"\n\
          1 VERSIONINFO\n FILEVERSION {a},{b},{c},{d}\n PRODUCTVERSION {a},{b},{c},{d}\n\
          BEGIN\n BLOCK \"StringFileInfo\"\n BEGIN\n  BLOCK \"040904B0\"\n  BEGIN\n\
-           VALUE \"CompanyName\", \"ZeroCAD\"\n\
-           VALUE \"FileDescription\", \"ZeroCAD - parametric CAD in the browser\"\n\
+           VALUE \"CompanyName\", \"GraviCAD\"\n\
+           VALUE \"FileDescription\", \"GraviCAD - parametric CAD in the browser\"\n\
            VALUE \"FileVersion\", \"{ver} ({build})\"\n\
-           VALUE \"ProductName\", \"ZeroCAD\"\n\
+           VALUE \"ProductName\", \"GraviCAD\"\n\
            VALUE \"ProductVersion\", \"{ver}\"\n\
            VALUE \"OriginalFilename\", \"zerocad.exe\"\n\
          END\n END\n BLOCK \"VarFileInfo\"\n BEGIN\n  VALUE \"Translation\", 0x409, 1200\n END\nEND\n",

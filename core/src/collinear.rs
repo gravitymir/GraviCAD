@@ -40,8 +40,19 @@ fn fl(x: f64) -> i64 {
 pub fn weld_vertices(pos: &[f32], eps: f64) -> Option<Vec<f32>> {
     let mut out = pos.to_vec();
     let mut grid: FxMap<Key, Vec<V3>> = FxMap::default();
+    // Точки, легшие в сетку сами (те же биты). Их повтор поиск всегда
+    // находит в них же: до них ближе eps (по каждой оси) никого не было,
+    // а после них в сетку ложатся только точки, у которых ближе eps
+    // никого нет, — и их самих тоже. Повтор — без поиска по 27 ячейкам
+    // (вершина входит в шесть углов: на срезе FINAL в 235 тысяч
+    // треугольников свеча втрое быстрее)
+    let mut own: FxMap<[u32; 3], ()> = FxMap::default();
     let mut changed = false;
     for i in (0..out.len() / 3 * 3).step_by(3) {
+        let bits = [out[i].to_bits(), out[i + 1].to_bits(), out[i + 2].to_bits()];
+        if own.contains_key(&bits) {
+            continue;
+        }
         let (x, y, z) = (out[i] as f64, out[i + 1] as f64, out[i + 2] as f64);
         let (ci, cj, ck) = (fl(x / eps), fl(y / eps), fl(z / eps));
         let mut hit: Option<V3> = None;
@@ -68,7 +79,60 @@ pub fn weld_vertices(pos: &[f32], eps: f64) -> Option<Vec<f32>> {
                     changed = true;
                 }
             }
-            None => grid.entry((ci, cj, ck)).or_default().push([x, y, z]),
+            None => {
+                grid.entry((ci, cj, ck)).or_default().push([x, y, z]);
+                own.insert(bits, ());
+            }
+        }
+    }
+    if changed { Some(out) } else { None }
+}
+
+/// Сварка только вершин загнутых треугольников (`fold_tris`): вершина
+/// уходит в первую (по порядку треугольников) вершину загибов, отстоящую
+/// не дальше `eps` по каждой оси, — во всей сетке. Остальные вершины не
+/// двигаются, в отличие от `weld_vertices`, которая на 0.003 мм ломает
+/// мелкие грани по всей модели. Лечит «щель» объединения: копия прошла
+/// в 0.5–2 мкм от старых вершин, и между почти совпавшими парами осталась
+/// двойная плёнка из двух треугольников (зеркало final --seed 5 --first 9).
+/// `None` — загибов нет или ничего не сварилось.
+/// Бит в бит с weldFoldVertices (web/geom.js)
+pub fn weld_fold_vertices(pos: &[f32], eps: f64) -> Option<Vec<f32>> {
+    let only = crate::afterbool::fold_tris(pos);
+    let mut reps: Vec<[f32; 3]> = Vec::new();
+    let mut map: FxMap<[u32; 3], [f32; 3]> = FxMap::default();
+    for t in 0..pos.len() / 9 {
+        if !only[t] {
+            continue;
+        }
+        for j in 0..3 {
+            let o = t * 9 + j * 3;
+            let v = [pos[o], pos[o + 1], pos[o + 2]];
+            let k = v.map(f32::to_bits);
+            if map.contains_key(&k) {
+                continue;
+            }
+            let near = |r: &&[f32; 3]| (0..3).all(|i| (r[i] as f64 - v[i] as f64).abs() <= eps);
+            match reps.iter().find(near) {
+                Some(r) => {
+                    map.insert(k, *r);
+                }
+                None => {
+                    reps.push(v);
+                    map.insert(k, v);
+                }
+            }
+        }
+    }
+    let mut out = pos.to_vec();
+    let mut changed = false;
+    for o in (0..out.len() / 3 * 3).step_by(3) {
+        let k = [out[o].to_bits(), out[o + 1].to_bits(), out[o + 2].to_bits()];
+        if let Some(r) = map.get(&k) {
+            if r.map(f32::to_bits) != k {
+                out[o..o + 3].copy_from_slice(r);
+                changed = true;
+            }
         }
     }
     if changed { Some(out) } else { None }
@@ -274,6 +338,30 @@ mod tests {
         let out = weld_vertices(&pos, 0.0015).expect("сварка");
         assert_eq!(&out[9..12], &[1., 0., 0.]);
         assert!(weld_vertices(&out, 0.0015).is_none());
+    }
+
+    /// щель: две дольки на общем ребре q–r навстречу друг другу, третьи
+    /// вершины разошлись на 2 мкм; рядом чужой треугольник с вершиной в 1 мкм
+    /// от p — его не трогают
+    fn slit_case() -> Vec<f32> {
+        vec![
+            0., 0., 0., 1., 0., 0., 0., 1., 0., // A = p q r
+            0.002, 0., 0., 0., 1., 0., 1., 0., 0., // B = p' r q
+            5., 0., 0., 6., 0., 0., 5., 1., 0., // далёкий
+            0.001, 0., 0., 0., 0., 1., 0., 1., 1., // чужой у p
+        ]
+    }
+
+    #[test]
+    fn weld_fold_vertices_closes_the_slit() {
+        let pos = slit_case();
+        assert_eq!(crate::fold_kinds(&pos).0, 1);
+        let out = weld_fold_vertices(&pos, 0.003).expect("сварка");
+        assert_eq!(&out[9..12], &[0., 0., 0.]);
+        assert_eq!(&out[..9], &pos[..9]);
+        assert_eq!(&out[12..], &pos[12..]);
+        assert!(weld_fold_vertices(&out, 0.003).is_none());
+        assert!(weld_fold_vertices(&pos, 0.001).is_none());
     }
 
     /// квадрат 0..2 с лишней вершиной посреди нижнего ребра (веер из неё)

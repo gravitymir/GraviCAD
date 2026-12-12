@@ -1,4 +1,4 @@
-//! ZeroCAD — параметрический CAD-сервер на чистом Rust (ноль зависимостей).
+//! GraviCAD — параметрический CAD-сервер на чистом Rust (ноль зависимостей).
 //! Редактор целиком живёт в браузере (web/: те же файлы — и расширение
 //! браузера); сервер отдаёт его и держит резервный движок csgrs.
 //!
@@ -43,6 +43,7 @@ mod native;
 mod paint;
 mod pattern;
 mod shell;
+mod select;
 mod sketch;
 mod solids;
 mod stl;
@@ -190,7 +191,7 @@ fn main() {
         eprintln!("не удалось занять {addr}: {e}");
         std::process::exit(1);
     });
-    println!("ZeroCAD {BUILD}: http://{addr}");
+    println!("GraviCAD {BUILD}: http://{addr}");
     println!("MCP for AI agents: http://{addr}/mcp (keep the editor tab open)");
     for stream in listener.incoming().flatten() {
         std::thread::spawn(|| handle(stream));

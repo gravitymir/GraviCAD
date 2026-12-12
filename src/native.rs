@@ -98,12 +98,12 @@ pub fn state(pos: &[f32]) -> Vec<(&'static str, Json)> {
     ]
 }
 
-/// Сетка проекта ZeroCAD (.zcad): поле mesh — Float32 в base64
+/// Сетка проекта GraviCAD (.zcad): поле mesh — Float32 в base64
 pub fn parse_zcad(bytes: &[u8]) -> Result<Vec<f32>, String> {
     let text = std::str::from_utf8(bytes).map_err(|_| "the .zcad file is not text".to_string())?;
     let j = Json::parse(text).ok_or("the .zcad file is not valid JSON")?;
     if j.get("format").and_then(Json::as_str) != Some("zerocad") {
-        return Err("not a ZeroCAD project".into());
+        return Err("not a GraviCAD project".into());
     }
     let b64 = j.get("mesh").and_then(Json::as_str).ok_or("the project has no mesh")?;
     let raw = crate::agent::base64_decode(b64).ok_or("broken mesh data in the project")?;
@@ -251,7 +251,8 @@ mod tests {
     #[test]
     fn schema_parses() {
         let Json::Arr(t) = tools() else { panic!("tools_native.js не разобрался") };
-        assert_eq!(t.len(), 3);
+        assert_eq!(t.len(), 5); // batch, help + три команды с файлами
+        assert!(is_native("help"));
         assert!(is_native("mesh_boolean") && !is_native("get_state"));
     }
 }

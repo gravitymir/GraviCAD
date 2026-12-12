@@ -1,7 +1,7 @@
 //! Мост к AI-агенту: MCP (Streamable HTTP, JSON-RPC 2.0) на `/mcp`.
 //!
 //! Геометрическое ядро живёт в браузере, поэтому команды агента исполняет
-//! открытая вкладка ZeroCAD, а сервер только передаёт их:
+//! открытая вкладка GraviCAD, а сервер только передаёт их:
 //!
 //!   агент --POST /mcp tools/call--> сервер --SSE event: command--> вкладка
 //!   агент <--------- ответ -------- сервер <--POST /agent/result--- вкладка
@@ -265,7 +265,7 @@ fn parse_str(b: &[u8], i: &mut usize) -> Option<String> {
 
 // ---------------- мост к вкладке ----------------
 
-/// Открытая вкладка ZeroCAD: SSE-поток и её метка (её вкладка придумывает
+/// Открытая вкладка GraviCAD: SSE-поток и её метка (её вкладка придумывает
 /// себе сама и повторяет в `hello` / `lead`, чтобы сервер мог их связать)
 struct Tab {
     id: u64,
@@ -287,7 +287,7 @@ struct Tab {
 const STUCK_AFTER: Duration = Duration::from_secs(600);
 
 struct Bridge {
-    /// открытые вкладки ZeroCAD (SSE-потоки)
+    /// открытые вкладки GraviCAD (SSE-потоки)
     tabs: Vec<Tab>,
     /// кому уходят команды агента: последняя открытая вкладка или та, в
     /// которую пользователь переключился. Раньше команда уходила во все
@@ -432,7 +432,7 @@ pub fn bye(body: &[u8]) -> bool {
     }
     // она считала команду (F5 посреди команды): ответа не будет — ждущий
     // агент сразу получает ошибку, мост свободен. Раньше он 10 минут
-    // отвечал «ZeroCAD is still running …»
+    // отвечал «GraviCAD is still running …»
     if let Some((cmd, tool)) = st.inflight.as_ref().filter(|f| f.3 == id as u64).map(|f| (f.0, f.1.clone())) {
         st.inflight = None;
         if st.pending.contains(&cmd) {
@@ -561,7 +561,7 @@ fn call_tab(tool: &str, args: &Json, timeout: Duration) -> Result<Json, String> 
     if let Some((_, busy, since, _)) = st.inflight.clone() {
         if since.elapsed() < STUCK_AFTER {
             return Err(format!(
-                "ZeroCAD is still running '{busy}' ({} s so far). Wait for it to finish before sending another command.",
+                "GraviCAD is still running '{busy}' ({} s so far). Wait for it to finish before sending another command.",
                 since.elapsed().as_secs()
             ));
         }
@@ -586,7 +586,7 @@ fn call_tab(tool: &str, args: &Json, timeout: Duration) -> Result<Json, String> 
             st.pending.remove(&id);
             if st.tabs.iter().any(|t| t.stale) {
                 return Err(format!(
-                    "The open ZeroCAD tab is an old page (built before the server was rebuilt). Reload it (F5) at http://127.0.0.1:{} and try again.",
+                    "The open GraviCAD tab is an old page (built before the server was rebuilt). Reload it (F5) at http://127.0.0.1:{} and try again.",
                     crate::port()
                 ));
             }
@@ -622,7 +622,7 @@ fn call_tab(tool: &str, args: &Json, timeout: Duration) -> Result<Json, String> 
         if now >= deadline {
             // inflight НЕ снимаем: вкладка всё ещё считает, и следующая
             // команда должна получить внятное «занято», а не уйти поверх
-            break Err(format!("ZeroCAD did not answer '{tool}' in {} s", timeout.as_secs()));
+            break Err(format!("GraviCAD did not answer '{tool}' in {} s", timeout.as_secs()));
         }
         st = cv.wait_timeout(st, deadline - now).unwrap().0;
     };
@@ -634,7 +634,7 @@ fn call_tab(tool: &str, args: &Json, timeout: Duration) -> Result<Json, String> 
 
 fn no_tab_message() -> String {
     format!(
-        "ZeroCAD is not open in a browser. Open http://127.0.0.1:{} and try again. Without the editor these work: {}, mesh_check, mesh_repair, mesh_boolean.",
+        "GraviCAD is not open in a browser. Open http://127.0.0.1:{} and try again. Without the editor these work: {}, mesh_check, mesh_repair, mesh_boolean.",
         crate::port(),
         crate::doc::COMMANDS.join(", ")
     )
@@ -688,20 +688,7 @@ pub fn mcp_with(body: &[u8], headless: bool) -> (&'static str, String) {
                 ("serverInfo", Json::obj(vec![("name", Json::str("zerocad")), ("version", Json::str(crate::BUILD))])),
                 (
                     "instructions",
-                    Json::str(
-                        "ZeroCAD is a mesh CAD editor running in the user's browser; the user watches every step live. \
-                         Units are millimetres, Z is up, the ground is z=0. A cube of size S spans 0..S on each axis; \
-                         a gear is centred on the Z axis. Faces are addressed by a point on the face (and optionally its normal). \
-                         \n\nUsual route: start from new_shape, draw a closed outline on a face with draw_circle / \
-                         draw_line / add_text, then give it depth with extrude_face (a distance, + outward and − into the \
-                         body) or cut_through (all the way through the body). add_frustum, add_revolve and add_sweep add \
-                         whole solids instead and need no outline. bevel_edges and bevel_outline round or chamfer what \
-                         exists; undo steps back. \
-                         \n\nAfter every change call get_state and check open_edges == 0 — that is what makes the mesh a \
-                         closed solid and printable, and export_stl warns when it is not. Call screenshot to see the model \
-                         rather than assuming it looks right; pass fit to frame it. \
-                         \n\nThe model is the user's document: every command replaces or reshapes what is on their screen, \
-                         and new_shape throws the current model away. Say what you are about to change before you change it.",
+                    Json::str(INSTRUCTIONS,
                     ),
                 ),
             ])
@@ -717,7 +704,7 @@ pub fn mcp_with(body: &[u8], headless: bool) -> (&'static str, String) {
             // Раньше здесь ждали вкладку 5 с и отдавали пустой массив, если не
             // дождались. Агент, запущенный раньше, чем пользователь открыл
             // вкладку, видел ноль инструментов, кешировал это на сессию и
-            // считал, что ZeroCAD ничего не умеет; listChanged = false обещает,
+            // считал, что GraviCAD ничего не умеет; listChanged = false обещает,
             // что список больше не поменяется, так что узнать правду было
             // неоткуда. Теперь ответ всегда полный и мгновенный.
             //
@@ -735,35 +722,18 @@ pub fn mcp_with(body: &[u8], headless: bool) -> (&'static str, String) {
                     }
                 }
             }
-            Json::obj(vec![("tools", Json::Arr(list))])
+            // короткая справка (как у Sculta): описание — `brief`, длинные
+            // описания параметров — до первой фразы; полное — `help`
+            Json::obj(vec![("tools", Json::Arr(list.iter().map(brief_tool).collect()))])
         }
         "tools/call" => {
             let name = params.get("name").and_then(Json::as_str).unwrap_or("").to_string();
             let args = params.get("arguments").cloned().unwrap_or(Json::Obj(vec![]));
-            // модель без вкладки: вкладки нет (или ?headless=1) — команду,
-            // которую умеет документ на сервере, считает он (doc.rs)
-            if crate::doc::supports(&name) && (headless || !tab_live()) {
-                let r = crate::doc::call(&name, &args).map(|res| Json::obj(vec![("ok", Json::Bool(true)), ("result", res)]));
-                let result = tool_result(&name, r.map_err(|e| format!("{name}: {e}")));
-                return ("200 OK", Json::obj(vec![("jsonrpc", Json::str("2.0")), ("id", id), ("result", result)]).dump());
+            if name == "batch" {
+                batch(&args, headless)
+            } else {
+                call_tool(&name, args, headless)
             }
-            // команды без вкладки: считает сам сервер (native.rs)
-            if crate::native::is_native(&name) {
-                let r = crate::native::call(&name, &args).map(|res| Json::obj(vec![("ok", Json::Bool(true)), ("result", res)]));
-                let result = tool_result(&name, r.map_err(|e| format!("{name}: {e}")));
-                return ("200 OK", Json::obj(vec![("jsonrpc", Json::str("2.0")), ("id", id), ("result", result)]).dump());
-            }
-            // import_3mf, open_project: файл читает сервер (вкладке диск
-            // недоступен) и отдаёт вкладке содержимое — тот же разбор, что у Open…
-            let args = if name == "import_3mf" || name == "open_project" || name == "trace_reference" || name == "texture_surface" {
-                match read_file_arg(&args, &name) {
-                    Ok(a) => a,
-                    Err(e) => return ("200 OK", Json::obj(vec![("jsonrpc", Json::str("2.0")), ("id", id), ("result",
-                        Json::obj(vec![("content", Json::Arr(vec![Json::obj(vec![("type", Json::str("text")), ("text", Json::Str(format!("{name}: {e}")))])])),
-                                       ("isError", Json::Bool(true))]))]).dump()),
-                }
-            } else { args };
-            tool_result(&name, call_tab(&name, &args, Duration::from_secs(120)))
         }
         _ => return ("200 OK", rpc_error(id, -32601, &format!("method not found: {method}"))),
     };
@@ -772,6 +742,306 @@ pub fn mcp_with(body: &[u8], headless: bool) -> (&'static str, String) {
         Json::obj(vec![("jsonrpc", Json::str("2.0")), ("id", id), ("result", result)]).dump(),
     )
 }
+
+
+/// Один tools/call: справка, документ на сервере (без вкладки), команды
+/// с файлами или вкладка. Ответ — результат MCP (`content`, `isError`)
+fn call_tool(name: &str, args: Json, headless: bool) -> Json {
+            if name == "help" {
+                let r = help(&args).map(|res| Json::obj(vec![("ok", Json::Bool(true)), ("result", res)]));
+                return tool_result(name, r.map_err(|e| format!("help: {e}")));
+            }
+            // модель без вкладки: вкладки нет (или ?headless=1) — команду,
+            // которую умеет документ на сервере, считает он (doc.rs)
+            if crate::doc::supports(name) && (headless || !tab_live()) {
+                let r = crate::doc::call(name, &args).map(|res| Json::obj(vec![("ok", Json::Bool(true)), ("result", res)]));
+                return tool_result(name, r.map_err(|e| format!("{name}: {e}")));
+            }
+            // команды без вкладки: считает сам сервер (native.rs)
+            if crate::native::is_native(name) {
+                let r = crate::native::call(name, &args).map(|res| Json::obj(vec![("ok", Json::Bool(true)), ("result", res)]));
+                return tool_result(name, r.map_err(|e| format!("{name}: {e}")));
+            }
+            // import_3mf, open_project: файл читает сервер (вкладке диск
+            // недоступен) и отдаёт вкладке содержимое — тот же разбор, что у Open…
+            let args = if name == "import_3mf" || name == "open_project" || name == "trace_reference" || name == "texture_surface" {
+                match read_file_arg(&args, name) {
+                    Ok(a) => a,
+                    Err(e) => return tool_result(name, Err(format!("{name}: {e}"))),
+                }
+            } else { args };
+            tool_result(name, call_tab(name, &args, Duration::from_secs(120)))
+}
+
+/// Поля ответа шага, которые в пачке не повторяются: размер сетки, рамка,
+/// счётчики; счётчики дефектов остаются, только если не ноль
+const BATCH_QUIET: [&str; 6] = ["triangles", "bbox_min", "bbox_max", "lines", "slivers", "undo_steps"];
+const BATCH_ZERO: [&str; 4] = ["open_edges", "nonmanifold_edges", "folded_edges", "thin_wedges"];
+
+/// batch {steps: [{command, args}]}: команды по порядку одним вызовом (идея
+/// Sculta-Pipe — агенту не нужен круг на каждую операцию). Каждый шаг идёт
+/// тем же путём, что отдельный вызов, и ложится в историю своим шагом.
+/// Первая ошибка останавливает пачку; сделанные шаги остаются в модели
+/// (их снимает undo), ответ называет номер шага и ошибку. Шаги — коротко
+/// (без размера сетки и нулевых дефектов), последний — полностью
+fn batch(a: &Json, headless: bool) -> Json {
+    let fail = |e: String| tool_result("batch", Err(format!("batch: {e}")));
+    let Some(Json::Arr(steps)) = a.get("steps") else { return fail("steps must be a list of {command, args}".into()) };
+    if steps.is_empty() {
+        return fail("steps is empty".into());
+    }
+    if steps.len() > 100 {
+        return fail(format!("{} steps, at most 100", steps.len()));
+    }
+    // всё проверить до первого шага: опечатка в пятом не должна оставить
+    // модель после четвёртого
+    let names: Vec<String> = full_tools().iter().filter_map(|t| t.get("name").and_then(Json::as_str).map(str::to_string)).collect();
+    for (i, st) in steps.iter().enumerate() {
+        let Some(cmd) = st.get("command").and_then(Json::as_str) else { return fail(format!("steps[{i}]: no command")) };
+        if cmd == "batch" || cmd == "screenshot" {
+            return fail(format!("steps[{i}]: {cmd} can not run inside batch — call it on its own"));
+        }
+        if !names.iter().any(|n| n == cmd) {
+            return fail(format!("steps[{i}]: no command {cmd}"));
+        }
+        if !matches!(st.get("args"), None | Some(Json::Obj(_))) {
+            return fail(format!("steps[{i}]: args must be an object"));
+        }
+    }
+    let mut done = Vec::new();
+    let n = steps.len();
+    for (i, st) in steps.iter().enumerate() {
+        let cmd = st.get("command").and_then(Json::as_str).unwrap_or("");
+        let args = st.get("args").cloned().unwrap_or(Json::Obj(vec![]));
+        let r = call_tool(cmd, args, headless);
+        let text = match r.get("content") {
+            Some(Json::Arr(c)) => c.first().and_then(|x| x.get("text")).and_then(Json::as_str).unwrap_or("").to_string(),
+            _ => String::new(),
+        };
+        if r.get("isError").and_then(Json::as_bool) == Some(true) {
+            let out = Json::obj(vec![
+                ("ok", Json::Bool(false)),
+                ("failed_step", Json::Num(i as f64)),
+                ("command", Json::str(cmd)),
+                ("error", Json::Str(text.clone())),
+                ("done", Json::Arr(done)),
+                ("note", Json::str("steps before failed_step stay in the model (undo takes them back one by one); the rest did not run")),
+            ]);
+            return tool_result("batch", Err(format!("batch: step {i} ({cmd}) failed: {text}\n{}", out.dump())));
+        }
+        let res = Json::parse(&text).unwrap_or(Json::Str(text));
+        let res = if i + 1 == n {
+            res
+        } else {
+            match res {
+                Json::Obj(kv) => Json::Obj(
+                    kv.into_iter()
+                        .filter(|(k, v)| !BATCH_QUIET.contains(&k.as_str()) && !(BATCH_ZERO.contains(&k.as_str()) && v.as_f64() == Some(0.0)))
+                        .collect(),
+                ),
+                x => x,
+            }
+        };
+        done.push(Json::obj(vec![("step", Json::Num(i as f64)), ("command", Json::str(cmd)), ("result", res)]));
+    }
+    tool_result("batch", Ok(Json::obj(vec![("ok", Json::Bool(true)), ("result", Json::obj(vec![("steps", Json::Arr(done))]))])))
+}
+
+/// Все команды полностью: вкладки (если она прислала список) или вшитые, и
+/// серверные
+fn full_tools() -> Vec<Json> {
+    let (m, _) = bridge();
+    let mut list = match m.lock().unwrap().tools.clone().unwrap_or_else(embedded_tools) {
+        Json::Arr(v) => v,
+        _ => vec![],
+    };
+    if let Json::Arr(n) = crate::native::tools() {
+        for t in n {
+            if !list.iter().any(|x| x.get("name").and_then(Json::as_str) == t.get("name").and_then(Json::as_str)) {
+                list.push(t);
+            }
+        }
+    }
+    list
+}
+
+/// Описание до первой фразы (не короче 20 знаков), не длиннее 110 знаков
+fn first_sentence(d: &str) -> String {
+    let mut cut = None;
+    for (i, _) in d.char_indices() {
+        if i >= 20 && (d[i..].starts_with(". ") || d[i..].starts_with("; ")) {
+            cut = Some(i);
+            break;
+        }
+    }
+    let s = match cut {
+        Some(i) => d[..i].to_string(),
+        None => d.to_string(),
+    };
+    if s.chars().count() <= 110 {
+        return s;
+    }
+    let head: String = s.chars().take(110).collect();
+    match head.rfind(' ') {
+        Some(i) => format!("{}…", &head[..i]),
+        None => head,
+    }
+}
+
+/// Массив из n чисел (`items: {type: number}`, `minItems == maxItems`) —
+/// его вид для описания: `[x,y,z]`, `[a,b]`; массив таких — `[[x,y,z], …]`
+fn tuple_shape(p: &Json) -> Option<String> {
+    let num_items = |q: &Json| matches!(q.get("items"), Some(Json::Obj(kv)) if kv.len() == 1 && q.get("items").and_then(|i| i.get("type")).and_then(Json::as_str) == Some("number"));
+    let is_arr = |q: &Json| q.get("type").and_then(Json::as_str) == Some("array");
+    if is_arr(p) && num_items(p) {
+        let (lo, hi) = (p.get("minItems").and_then(Json::as_f64), p.get("maxItems").and_then(Json::as_f64));
+        return Some(match (lo, hi) {
+            (Some(a), Some(b)) if a == b && a == 3.0 => "[x,y,z]".into(),
+            (Some(a), Some(b)) if a == b && a == 2.0 => "[a,b]".into(),
+            (Some(a), Some(b)) if a == b => format!("[{a} numbers]"),
+            (None, None) => "[numbers]".into(),
+            _ => return None,
+        });
+    }
+    if is_arr(p) {
+        if let Some(it) = p.get("items") {
+            if is_arr(it) && num_items(it) && it.get("minItems").is_some() {
+                return tuple_shape(it).map(|s| format!("[{s}, …]"));
+            }
+        }
+    }
+    None
+}
+
+/// Параметр для короткого списка: описание длиннее 100 знаков — до первой
+/// фразы; массив чисел — `[x,y,z]` в описании вместо items/minItems/maxItems;
+/// вложенный объект (или массив объектов) — перечень его полей в описании
+/// (полная схема — в help)
+fn brief_param(p: &Json) -> Json {
+    let mut d = p.get("description").and_then(Json::as_str).map(str::to_string);
+    if let Some(x) = &d {
+        if x.chars().count() > 100 {
+            d = Some(first_sentence(x));
+        }
+    }
+    let join = |head: String| -> Json {
+        Json::Str(match &d {
+            Some(x) => format!("{head} {x}"),
+            None => head,
+        })
+    };
+    if let Some(sh) = tuple_shape(p) {
+        return Json::obj(vec![("type", Json::str("array")), ("description", join(sh))]);
+    }
+    let keys = |o: Option<&Json>| -> Option<String> {
+        match o? {
+            Json::Obj(kv) => Some(kv.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>().join(", ")),
+            _ => None,
+        }
+    };
+    let ty = p.get("type").and_then(Json::as_str);
+    let tail = |head: String| -> Json {
+        Json::Str(match &d {
+            Some(x) => format!("{x} {head}"),
+            None => head,
+        })
+    };
+    if ty == Some("object") {
+        if let Some(k) = keys(p.get("properties")) {
+            return Json::obj(vec![("type", Json::str("object")), ("description", tail(format!("{{{k}}}")))]);
+        }
+    }
+    if ty == Some("array") {
+        if let Some(it) = p.get("items") {
+            if it.get("type").and_then(Json::as_str) == Some("object") {
+                if let Some(k) = keys(it.get("properties")) {
+                    return Json::obj(vec![("type", Json::str("array")), ("description", tail(format!("[{{{k}}}, …]")))]);
+                }
+            }
+        }
+    }
+    let Json::Obj(kv) = p else { return p.clone() };
+    Json::Obj(
+        kv.iter()
+            .map(|(k, v)| if k == "description" { (k.clone(), Json::Str(d.clone().unwrap_or_default())) } else { (k.clone(), v.clone()) })
+            .collect(),
+    )
+}
+
+/// Команда для tools/list (вдвое короче полной): описание — `brief`,
+/// параметры — `brief_param`, пустой `required` убирается
+fn brief_tool(t: &Json) -> Json {
+    let Json::Obj(kv) = t else { return t.clone() };
+    let brief = t.get("brief").cloned();
+    let mut out = Vec::new();
+    for (k, v) in kv {
+        match k.as_str() {
+            "brief" => {}
+            "description" => out.push((k.clone(), brief.clone().unwrap_or_else(|| v.clone()))),
+            "inputSchema" => {
+                let mut sk = Vec::new();
+                if let Json::Obj(skv) = v {
+                    for (k2, v2) in skv {
+                        match (k2.as_str(), v2) {
+                            ("properties", Json::Obj(props)) => sk.push((k2.clone(), Json::Obj(props.iter().map(|(n, p)| (n.clone(), brief_param(p))).collect()))),
+                            ("required", Json::Arr(r)) if r.is_empty() => {}
+                            _ => sk.push((k2.clone(), v2.clone())),
+                        }
+                    }
+                }
+                out.push((k.clone(), Json::Obj(sk)));
+            }
+            _ => out.push((k.clone(), v.clone())),
+        }
+    }
+    Json::Obj(out)
+}
+
+/// help {command}: полное описание команды и её параметров; без команды —
+/// обычный путь и все команды коротко
+fn help(a: &Json) -> Result<Json, String> {
+    let list = full_tools();
+    let Some(name) = a.get("command").and_then(Json::as_str).filter(|s| !s.is_empty()) else {
+        let cmds: Vec<(String, Json)> = list
+            .iter()
+            .filter_map(|t| Some((t.get("name")?.as_str()?.to_string(), t.get("brief").or(t.get("description"))?.clone())))
+            .collect();
+        return Ok(Json::obj(vec![("usage", Json::str(INSTRUCTIONS)), ("commands", Json::Obj(cmds))]));
+    };
+    let t = list.iter().find(|t| t.get("name").and_then(Json::as_str) == Some(name)).ok_or_else(|| format!("no command {name}"))?;
+    let mut params = Vec::new();
+    if let Some(Json::Obj(props)) = t.get("inputSchema").and_then(|s| s.get("properties")) {
+        for (k, p) in props {
+            params.push((k.clone(), p.clone()));
+        }
+    }
+    let req = t.get("inputSchema").and_then(|s| s.get("required")).cloned().unwrap_or(Json::Arr(vec![]));
+    Ok(Json::obj(vec![
+        ("command", Json::str(name)),
+        ("description", t.get("description").cloned().unwrap_or(Json::Null)),
+        ("parameters", Json::Obj(params)),
+        ("required", req),
+    ]))
+}
+
+/// Как работать с GraviCAD — `instructions` при initialize и `help` без команды
+const INSTRUCTIONS: &str = "GraviCAD is a mesh CAD editor running in the user's browser; the user watches every step live. \
+                         Units are millimetres, Z is up, the ground is z=0. A cube of size S spans 0..S on each axis; \
+                         a gear is centred on the Z axis. Faces are given by a point on the face (and optionally its normal) or by side: face \"top\" (front looks to -Y); \
+                         bevel_edges takes points on edges or edges by meaning: edges \"top_rim\", \"vertical\", \"all\". \
+                         \n\nUsual route: start from new_shape, draw a closed outline on a face with draw_circle / \
+                         draw_line / add_text, then give it depth with extrude_face (a distance, + outward and − into the \
+                         body) or cut_through (all the way through the body). add_frustum, add_revolve and add_sweep add \
+                         whole solids instead and need no outline. bevel_edges and bevel_outline round or chamfer what \
+                         exists; undo steps back. \
+                         \n\nAfter every change call get_state and check open_edges == 0 — that is what makes the mesh a \
+                         closed solid and printable, and export_stl warns when it is not. Call screenshot to see the model \
+                         rather than assuming it looks right; pass fit to frame it. \
+                         \n\nThe model is the user's document: every command replaces or reshapes what is on their screen, \
+                         and new_shape throws the current model away. Say what you are about to change before you change it. \
+                         \n\nDescriptions in this tool list are short: call help with a command name for its full description and \
+                         every parameter before relying on details (help without a name lists all commands). \
+                         batch runs several commands in one call and stops at the first error — use it for a known sequence of steps.";
 
 /// ответ вкладки → результат MCP tools/call
 fn tool_result(name: &str, r: Result<Json, String>) -> Json {
@@ -1047,7 +1317,7 @@ mod tests {
     }
 
     /// Вшитый `web/tools.js` разбирается, и `tools/list` без вкладки не пуст:
-    /// пустой список агент кеширует и решает, что ZeroCAD ничего не умеет.
+    /// пустой список агент кеширует и решает, что GraviCAD ничего не умеет.
     #[test]
     fn tools_list_without_tab() {
         let Json::Arr(tools) = embedded_tools() else { panic!("tools.js не разобрался в массив") };
@@ -1071,6 +1341,24 @@ mod tests {
         }
         // «gear» — колесо-дозатор: без этой оговорки агент строит «шестерню»
         assert!(b.contains("NOT a toothed gear"), "new_shape не предупреждает про gear");
+    }
+
+    #[test]
+    fn tools_list_is_short_help_is_full() {
+        // список — коротко (вдвое меньше полного), полное — в help
+        let (_, b) = mcp(br#"{"jsonrpc":"2.0","id":4,"method":"tools/list","params":{}}"#);
+        assert!(b.len() < 30_000, "tools/list {} байт", b.len());
+        assert!(!b.contains("\"brief\""), "brief утёк в tools/list");
+        assert!(!b.contains("minItems"), "в коротком списке остались minItems");
+        assert!(b.contains("\"help\""), "в tools/list нет help");
+        assert!(b.contains("[x,y,z]"), "точки не свёрнуты в [x,y,z]");
+        let (_, h) = mcp(br#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"help","arguments":{"command":"bevel_edges"}}}"#);
+        assert!(h.contains("minItems") && h.contains("top_rim"), "help bevel_edges без полной схемы: {h}");
+        assert!(h.contains("Each edge is given by a point on it"), "help без полного описания: {h}");
+        let (_, h) = mcp(br#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"help","arguments":{}}}"#);
+        assert!(h.contains("Usual route") && h.contains("mesh_boolean"), "help без команды: {h}");
+        let (_, h) = mcp(br#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"help","arguments":{"command":"nope"}}}"#);
+        assert!(h.contains("isError") && h.contains("no command nope"), "help nope: {h}");
     }
     /// HELP.md — справочник команд для агента — не отстаёт от `web/tools.js`:
     /// в нём есть раздел про каждую команду (обновляется `python assets/gen_help.py`)

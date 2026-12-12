@@ -523,7 +523,7 @@ fn chain_param_of(ch: &Chain, p: V3) -> Option<f64> {
     None
 }
 
-fn chain_point_at(ch: &Chain, s: f64) -> V3 {
+pub fn chain_point_at(ch: &Chain, s: f64) -> V3 {
     let s = 0f64.max(ch.total.min(s));
     let mut i = 1;
     while i < ch.cum.len() - 1 && ch.cum[i] < s {

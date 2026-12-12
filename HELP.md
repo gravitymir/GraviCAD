@@ -1,6 +1,6 @@
-# ZeroCAD — справочник для AI-агента
+# GraviCAD — справочник для AI-агента
 
-Как строить модели в ZeroCAD через MCP: подключение, правила, частые ошибки
+Как строить модели в GraviCAD через MCP: подключение, правила, частые ошибки
 и **все команды с параметрами**. Подробности устройства — в `README.md`
 (раздел «MCP: AI-агент рисует»).
 
@@ -11,7 +11,7 @@
   `claude mcp add --transport http zerocad http://127.0.0.1:9000/mcp`
 - **Команды исполняет открытая вкладка редактора** (`http://127.0.0.1:9000`):
   вся геометрия считается в браузере. Нет вкладки — ошибка
-  «ZeroCAD is not open in a browser»: попросите пользователя открыть ссылку.
+  «GraviCAD is not open in a browser»: попросите пользователя открыть ссылку.
 - Команда уходит **одной ведущей вкладке** — той, что открыли последней или
   в которую пользователь только что кликнул. Вкладка подтверждает получение;
   молчит 5 с (закрыта) — команда уходит следующей.
@@ -86,7 +86,7 @@
 
 <!-- commands:begin -->
 
-## Все команды (51)
+## Все команды (54)
 
 _Сгенерировано из `web/tools.js` и `web/tools_native.js` скриптом `assets/gen_help.py` — правьте описания там и перезапустите скрипт._
 
@@ -102,12 +102,13 @@ _Сгенерировано из `web/tools.js` и `web/tools_native.js` скр�
 - **История шагов:** `get_history`, `edit_step`, `delete_step`, `undo`
 - **Машина: обводка по фото и детали:** `trace_car`, `trace_reference`, `name_part`
 - **Без вкладки: файлы сеток (считает сам сервер):** `mesh_check`, `mesh_repair`, `mesh_boolean`
+- **Прочее:** `inspect`, `batch`, `help`
 
 ## Состояние и вид
 
 ### `get_state`
 
-Current model: triangle count, volume (mm³), bounding box, open edges (0 = closed solid), drawn lines, undo steps, folded_edges (mesh defects: a triangle lying back on its neighbour — should be 0), thin_wedges (honest knife-thin blades of material where two faces meet at under ~11°, e.g. a cut almost along a sloped wall), and round_faces — every hole, cylinder, cone and sphere still on the mesh with kind, hole (true = faces look at the axis), diameter (cone: diameter1, diameter2), center (start on the axis), axis and length in mm.
+Current model: triangle count, volume (mm³), bounding box, open edges (0 = closed solid), drawn lines, undo steps, folded_edges (mesh defects: a triangle lying back on its neighbour — should be 0), thin_wedges (honest knife-thin blades of material where two faces meet at under ~11°, e.g. a cut almost along a sloped wall), and round_faces — every hole, cylinder, cone and sphere still on the mesh with kind, hole (true = faces look at the axis), diameter (cone: diameter1, diameter2), center (start on the axis), axis and length in mm; a rounded edge (torus) has fillet_radius, ring_diameter (of the tube's middle circle) and center (the tube's centre).
 
 Без параметров.
 
@@ -179,7 +180,7 @@ Start a new model from a preset shape, replacing the current model. size is the 
 
 ### `open_project`
 
-Open a ZeroCAD project (.zcad, written by save_file or the File menu), replacing the current model: mesh, lines, part names and the parametric history — continue with get_history / edit_step.
+Open a GraviCAD project (.zcad, written by save_file or the File menu), replacing the current model: mesh, lines, part names and the parametric history — continue with get_history / edit_step.
 
 | параметр | тип | нужен | описание |
 |---|---|---|---|
@@ -187,7 +188,7 @@ Open a ZeroCAD project (.zcad, written by save_file or the File menu), replacing
 
 ### `import_3mf`
 
-Open a 3MF file, replacing the current model (undo brings it back). A 3MF written by ZeroCAD opens as the full project; one from another program (or edited there) opens as its mesh, converted to mm from its unit, with component transforms applied. Objects that touch each other (share vertices, like letters inlaid in a pocket of a wall) are not welded: in each touching group the largest object becomes the main body and the others separate parts — listed as objects [{name, triangles, volume_mm3, filament}], painted whole with paint_face body: true, exported as their own objects; mesh edits (extrude, booleans…) work on the main body only, lay_flat turns the parts too. Answer says opened: project or mesh.
+Open a 3MF file, replacing the current model (undo brings it back). A 3MF written by GraviCAD opens as the full project; one from another program (or edited there) opens as its mesh, converted to mm from its unit, with component transforms applied. Objects that touch each other (share vertices, like letters inlaid in a pocket of a wall) are not welded: in each touching group the largest object becomes the main body and the others separate parts — listed as objects [{name, triangles, volume_mm3, filament}], painted whole with paint_face body: true, exported as their own objects; mesh edits (extrude, booleans…) work on the main body only, lay_flat turns the parts too. Answer says opened: project or mesh.
 
 | параметр | тип | нужен | описание |
 |---|---|---|---|
@@ -195,7 +196,7 @@ Open a 3MF file, replacing the current model (undo brings it back). A 3MF writte
 
 ### `save_file`
 
-Save the model to a file — the same as the File menu. format: zcad (the ZeroCAD project: mesh, lines, names — opens back with Open project), stl (printing), 3mf (printing; also carries the project inside and opens back with import_3mf), glb (three.js), obj, step (faceted AP214 solid; needs a closed mesh). The server writes it to its exports folder and returns the path, size and whether the mesh is printable.
+Save the model to a file — the same as the File menu. format: zcad (the GraviCAD project: mesh, lines, names — opens back with Open project), stl (printing), 3mf (printing; also carries the project inside and opens back with import_3mf), glb (three.js), obj, step (faceted AP214 solid; needs a closed mesh). The server writes it to its exports folder and returns the path, size and whether the mesh is printable.
 
 | параметр | тип | нужен | описание |
 |---|---|---|---|
@@ -212,7 +213,7 @@ Export the model as a binary STL (millimetres) for 3D printing, with separate pa
 
 ### `export_3mf`
 
-Export the model as 3MF (millimetres, accepted by PrusaSlicer, Bambu Studio, Orca, Cura). The whole ZeroCAD project (lines, points, hard edges) rides inside, so import_3mf or Open… in the editor restores it fully; slicers ignore that part. Separate parts (objects in get_state) are written as their own objects with their filament, so the slicer sees each part. The server saves the file to its exports folder and returns the path.
+Export the model as 3MF (millimetres, accepted by PrusaSlicer, Bambu Studio, Orca, Cura). The whole GraviCAD project (lines, points, hard edges) rides inside, so import_3mf or Open… in the editor restores it fully; slicers ignore that part. Separate parts (objects in get_state) are written as their own objects with their filament, so the slicer sees each part. The server saves the file to its exports folder and returns the path.
 
 | параметр | тип | нужен | описание |
 |---|---|---|---|
@@ -274,11 +275,12 @@ Bend a drawn straight line into an arc through its own ends and a handle point �
 
 ### `extrude_face`
 
-Push/pull the face region under a point by a distance along its normal: positive adds material, negative cuts into the body (like E in the editor). The region is bounded by drawn lines and edges.
+Push/pull the face region under a point (or a side: face "top") by a distance along its normal: positive adds material, negative cuts into the body (like E in the editor). The region is bounded by drawn lines and edges.
 
 | параметр | тип | нужен | описание |
 |---|---|---|---|
-| `point` | [x, y, z] | да | a point on the face, mm |
+| `point` | [x, y, z] |  | a point on the face, mm |
+| `face` | top \| bottom \| front \| back \| left \| right \| +x \| -x \| +y \| -y \| +z \| -z |  | instead of point: the face by its side, as on the ViewCube (front looks to -Y, right to +X). The largest face region in the outermost plane facing that side; the answer's selected tells which (point, area, faces_on_plane). Kept as the word in the history, so edit_step finds the face again |
 | `normal` | [x, y, z] |  | optional face normal to choose between faces meeting at the point |
 | `distance` | number | да | mm, + out of the face, − into the body |
 | `operation` | auto \| join \| cut |  | auto: into the body cuts, outward joins |
@@ -290,7 +292,8 @@ Cut the face region under a point straight through the whole body along the face
 
 | параметр | тип | нужен | описание |
 |---|---|---|---|
-| `point` | [x, y, z] | да | a point inside the region, mm |
+| `point` | [x, y, z] |  | a point inside the region, mm |
+| `face` | top \| bottom \| front \| back \| left \| right \| +x \| -x \| +y \| -y \| +z \| -z |  | instead of point: the face by its side, as on the ViewCube (front looks to -Y, right to +X). The largest face region in the outermost plane facing that side; the answer's selected tells which (point, area, faces_on_plane). Kept as the word in the history, so edit_step finds the face again |
 | `normal` | [x, y, z] |  | optional face normal |
 
 ### `cut_plane`
@@ -415,11 +418,12 @@ Sweep a flat closed profile given in 3D along a polyline path — the same build
 
 ### `bevel_edges`
 
-Chamfer (segments = 1) or round/fillet (segments ≥ 2) straight edges of the body — the same tool as Ctrl+B. A convex (outer) edge is cut away; a concave (inner) edge gets material added — a cove between the two faces. Each edge is given by a point on it (not at a corner). size is the setback along each face from the edge; on a 90° edge the fillet radius equals size. Ball corner: where three of the edges meet at right angles (all outer or all inner) the corner becomes a piece of a sphere of radius size instead of a crease — pass corner points in vertices to take all edges meeting there at once (an inner corner gets material, which strengthens it); points that are not such corners just get their edges rounded. A size that would break the body is refused and the error names the largest working size for these edges.
+Chamfer (segments = 1) or round/fillet (segments ≥ 2) straight edges of the body — the same tool as Ctrl+B. A convex (outer) edge is cut away; a concave (inner) edge gets material added — a cove between the two faces. Each edge is given by a point on it (not at a corner), or edges by meaning: edges "top_rim", "vertical", "all". size is the setback along each face from the edge; on a 90° edge the fillet radius equals size. Ball corner: where three of the edges meet at right angles (all outer or all inner) the corner becomes a piece of a sphere of radius size instead of a crease — pass corner points in vertices to take all edges meeting there at once (an inner corner gets material, which strengthens it); points that are not such corners just get their edges rounded. A size that would break the body is refused and the error names the largest working size for these edges.
 
 | параметр | тип | нужен | описание |
 |---|---|---|---|
 | `points` | массив точек [x,y,z] |  | one point on each edge, mm |
+| `edges` | top_rim \| bottom_rim \| front_rim \| back_rim \| left_rim \| right_rim \| along_x \| along_y \| along_z \| vertical \| all |  | instead of points: edges by meaning. <side>_rim — the straight edges lying in the outermost plane facing that side (the rim of the top face and of everything at its height); along_x/along_y/along_z (vertical = along_z) — straight edges parallel to the axis; all — every straight edge of the body. The answer's selected lists the points taken; the word stays in the history, so edit_step picks the edges again |
 | `vertices` | массив точек [x,y,z] |  | points whose edges are all rounded; where three edges meet at 90° the corner becomes a ball, mm |
 | `size` | number | да | mm, setback along the faces |
 | `segments` | integer |  | 1 — chamfer, 2–32 — round (default 8) |
@@ -585,6 +589,7 @@ Paint faces with a filament for multi-colour printing — the same as Shift+1…
 | параметр | тип | нужен | описание |
 |---|---|---|---|
 | `point` | [x, y, z] |  | a point on the face, mm |
+| `face` | top \| bottom \| front \| back \| left \| right \| +x \| -x \| +y \| -y \| +z \| -z |  | instead of point: the face by its side, as in extrude_face |
 | `normal` | [x, y, z] |  | optional face normal to choose between faces meeting at the point |
 | `faces` | массив object |  | several faces at once: [{point, normal}] instead of point/normal |
 | `filament` | integer | да | 1–8; 1 clears the paint |
@@ -669,7 +674,7 @@ Name the part of the body under a point, or place a hotspot there. Names are the
 
 ### `mesh_check`
 
-Check a mesh file (STL, 3MF or a ZeroCAD .zcad project) without opening the editor (works with no browser tab): triangle count, volume (mm³), bounding box, open edges and edges shared by three or more faces (both 0 = a closed solid a slicer accepts), folded edges. The file is a path or a name in exports/.
+Check a mesh file (STL, 3MF or a GraviCAD .zcad project) without opening the editor (works with no browser tab): triangle count, volume (mm³), bounding box, open edges and edges shared by three or more faces (both 0 = a closed solid a slicer accepts), folded edges. The file is a path or a name in exports/.
 
 | параметр | тип | нужен | описание |
 |---|---|---|---|
@@ -696,5 +701,33 @@ Boolean of two closed solids from files (STL, 3MF or .zcad) without opening the 
 | `op` | union \| subtract \| intersect | да | operation; subtract is a minus b |
 | `name` | string |  | name of the result in exports/ (default: <a>_<op>_<b>) |
 | `format` | stl \| 3mf |  | file type of the result (default stl) |
+
+## Прочее
+
+### `inspect`
+
+Check the model for 3D printing and get findings in words, each with a severity (error stops printing, warning prints badly, info is a note), a point where it is and its numbers: open or non-manifold edges (holes in the mesh), parts that start in the air, closed cavities, separate bodies, walls thinner than min_wall (measured by a ray from each face straight into the body), faces facing down steeper than max_overhang_deg from vertical (need support unless a short bridge), nothing flat on the bed or a tall narrow footprint, and a model larger than bed. printable is true when there are no errors. Run it before export_stl / export_3mf and after big changes.
+
+| параметр | тип | нужен | описание |
+|---|---|---|---|
+| `min_wall` | number |  | thinnest wall that prints, mm (default 0.8 — two lines of a 0.4 nozzle) |
+| `max_overhang_deg` | number |  | steepest overhang without support, degrees from vertical (default 45) |
+| `bed` | [x, y, z] |  | printer build volume [x, y, z] mm; omitted — not checked |
+
+### `batch`
+
+Run several model commands in one call, in order — each step is the same as calling that command on its own and becomes its own history step. All commands are checked to exist before the first step runs. The first error stops the batch: the answer names the step and the error, steps before it stay in the model (undo takes them back one by one), the rest do not run. Steps are answered briefly (no triangle count, bounding box or zero defect counters); the last step in full. screenshot and batch can not be steps. Example: steps [{command: new_shape, args: {shape: cube, size: 30}}, {command: extrude_face, args: {face: top, distance: 5}}, {command: bevel_edges, args: {edges: vertical, size: 2}}].
+
+| параметр | тип | нужен | описание |
+|---|---|---|---|
+| `steps` | массив object | да | up to 100 steps, each {command, args} |
+
+### `help`
+
+The full description of a command and of each of its parameters (tools/list carries short ones to keep the list small). Without command: the usual route and the list of commands with their short descriptions. Works with no browser tab.
+
+| параметр | тип | нужен | описание |
+|---|---|---|---|
+| `command` | string |  | command name, e.g. bevel_edges |
 
 <!-- commands:end -->

@@ -191,9 +191,12 @@ pub fn round_faces(pos: &[f32], recorded: Option<&Json>) -> Json {
             e.push(("axis", r3(s.e, 4)));
             e.push(("length", Json::Num(fixed(tmax - tmin, 3))));
         } else {
-            e.push(("center", r3(s.c, 3)));
+            // у тора — центр трубки: c сдвинут по оси на h
+            e.push(("center", r3(if s.k == b't' { adds(s.c, s.e, s.h) } else { s.c }, 3)));
             if s.k == b't' {
                 e.push(("axis", r3(s.e, 4)));
+                e.push(("fillet_radius", Json::Num(fixed(s.r, 3))));
+                e.push(("ring_diameter", Json::Num(fixed(2.0 * s.big_r, 3))));
             }
         }
         e.push(("triangles", Json::Num(cnt as f64)));

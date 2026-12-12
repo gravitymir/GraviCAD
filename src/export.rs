@@ -77,7 +77,7 @@ fn indexed(pos: &[f32]) -> (Vec<[f32; 3]>, Vec<[usize; 3]>) {
 /// buildOBJ
 pub fn obj(pos: &[f32], name: &str, build: &str) -> String {
     let (verts, tris) = indexed(pos);
-    let mut out = vec![format!("# ZeroCAD {build} — units: millimetres, Z up"), format!("o {name}")];
+    let mut out = vec![format!("# GraviCAD {build} — units: millimetres, Z up"), format!("o {name}")];
     for v in &verts {
         out.push(format!("v {} {} {}", to_fixed(v[0] as f64, 4), to_fixed(v[1] as f64, 4), to_fixed(v[2] as f64, 4)));
     }
@@ -142,8 +142,8 @@ pub fn step(pos: &[f32], name: &str, build: &str, stamp: &str) -> String {
     let mut out = vec![
         "ISO-10303-21;".to_string(),
         "HEADER;".into(),
-        "FILE_DESCRIPTION(('ZeroCAD faceted solid'),'2;1');".into(),
-        format!("FILE_NAME('{nm}.step','{stamp}',(''),(''),'ZeroCAD {}','ZeroCAD','');", esc(build)),
+        "FILE_DESCRIPTION(('GraviCAD faceted solid'),'2;1');".into(),
+        format!("FILE_NAME('{nm}.step','{stamp}',(''),(''),'GraviCAD {}','GraviCAD','');", esc(build)),
         "FILE_SCHEMA(('AUTOMOTIVE_DESIGN { 1 0 10303 214 1 1 1 1 }'));".into(),
         "ENDSEC;".into(),
         "DATA;".into(),
@@ -368,7 +368,7 @@ pub fn glb(parts: &[(String, Vec<f32>)], empties: &[Named], root: &str, build: &
     nodes.push(Json::obj(vec![("name", s(if root.is_empty() { "car" } else { root })), ("children", Json::Arr(children))]));
     let off = bin.len();
     let json = Json::obj(vec![
-        ("asset", Json::obj(vec![("version", s("2.0")), ("generator", Json::Str(format!("ZeroCAD {build}")))])),
+        ("asset", Json::obj(vec![("version", s("2.0")), ("generator", Json::Str(format!("GraviCAD {build}")))])),
         ("scene", num(0.0)),
         ("scenes", Json::Arr(vec![Json::obj(vec![("nodes", Json::Arr(vec![num((nodes.len() - 1) as f64)]))])])),
         ("nodes", Json::Arr(nodes)),

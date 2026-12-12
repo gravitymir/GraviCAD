@@ -35,6 +35,28 @@ impl Keys {
     }
 }
 
+/// Номера вершин треугольников и точки (первое вхождение) — то же, что
+/// `Keys::of` по всем углам подряд, но через `corner_ids` (ключ u32 вместо
+/// usize в карте троек и без второго поиска)
+fn vert_ids(pos: &[f32]) -> (Vec<[usize; 3]>, Vec<V3>) {
+    let (cid, nv) = crate::cracks::corner_ids(pos);
+    let mut pv: Vec<V3> = vec![[0.0; 3]; nv];
+    let mut seen = vec![false; nv];
+    for (c, &k) in cid.iter().enumerate() {
+        if !seen[k as usize] {
+            seen[k as usize] = true;
+            pv[k as usize] = [pos[c * 3] as f64, pos[c * 3 + 1] as f64, pos[c * 3 + 2] as f64];
+        }
+    }
+    let tt = (0..pos.len() / 9).map(|t| [cid[t * 3] as usize, cid[t * 3 + 1] as usize, cid[t * 3 + 2] as usize]).collect();
+    (tt, pv)
+}
+/// полуребро a→b одним числом
+#[inline]
+fn hk(a: usize, b: usize) -> u64 {
+    (a as u64) << 32 | b as u64
+}
+
 #[inline]
 fn emit(out: &mut Vec<f32>, p: V3) {
     out.extend_from_slice(&[p[0] as f32, p[1] as f32, p[2] as f32]);
@@ -149,10 +171,35 @@ pub fn resolve_degenerate(arr: &[f32]) -> Option<Vec<f32>> {
     Some(out)
 }
 
+/// Ребро (номера вершин из `corner_ids`) → первые два треугольника на нём
+/// в порядке обхода и сколько их всего: то же, что список треугольников
+/// ребра в `Map` geom.js, когда нужен только случай «ровно два». Ключи —
+/// одно u64 вместо пары троек i64, и без вектора на каждое ребро: на
+/// зеркале FINAL (235 тысяч треугольников) подсчёт загибов втрое быстрее
+type Pair = (u32, u32, u32);
+#[inline]
+fn edge_push(edges: &mut FxMap<u64, Pair>, cid: &[u32], t: usize) {
+    for e in 0..3 {
+        let (k1, k2) = (cid[t * 3 + e], cid[t * 3 + (e + 1) % 3]);
+        if k1 == k2 {
+            continue;
+        }
+        let p = edges.entry(crate::cracks::ek2(k1, k2)).or_insert((u32::MAX, u32::MAX, 0));
+        match p.2 {
+            0 => p.0 = t as u32,
+            1 => p.1 = t as u32,
+            _ => {}
+        }
+        p.2 += 1;
+    }
+}
+
 /// `foldedEdgeCount(pos)`: рёбра, где два треугольника смотрят навстречу.
 pub fn folded_edge_count(pos: &[f32]) -> usize {
-    let mut edges: FxMap<(K, K), Vec<usize>> = FxMap::default();
-    let mut nn: Vec<Option<V3>> = Vec::new();
+    let (cid, _) = crate::cracks::corner_ids(pos);
+    let mut edges: FxMap<u64, Pair> = FxMap::default();
+    edges.reserve(pos.len() / 6);
+    let mut nn: Vec<Option<V3>> = Vec::with_capacity(pos.len() / 9);
     for t in 0..pos.len() / 9 {
         let o = t * 9;
         let f = |i: usize| pos[o + i] as f64;
@@ -167,19 +214,12 @@ pub fn folded_edge_count(pos: &[f32]) -> usize {
         } else {
             None
         });
-        for e in 0..3 {
-            let (o1, o2) = (o + e * 3, o + ((e + 1) % 3) * 3);
-            let k1 = key_of(pos[o1] as f64, pos[o1 + 1] as f64, pos[o1 + 2] as f64);
-            let k2 = key_of(pos[o2] as f64, pos[o2 + 1] as f64, pos[o2 + 2] as f64);
-            if k1 == k2 {
-                continue;
-            }
-            edges.entry(if k1 < k2 { (k1, k2) } else { (k2, k1) }).or_default().push(t);
-        }
+        edge_push(&mut edges, &cid, t);
     }
     let mut n = 0;
-    for l in edges.values() {
-        if l.len() == 2 {
+    for e in edges.values() {
+        if e.2 == 2 {
+            let l = [e.0 as usize, e.1 as usize];
             if let (Some(a), Some(b)) = (nn[l[0]], nn[l[1]]) {
                 if a[0] * b[0] + a[1] * b[1] + a[2] * b[2] < -0.98 {
                     n += 1;
@@ -203,17 +243,14 @@ pub fn flip_folds(pos: &[f32]) -> Option<Vec<f32>> {
     let mut any = false;
     for _ in 0..4 {
         let n_t = cur.len() / 9;
-        let mut ks = Keys::new();
-        let mut tt: Vec<[usize; 3]> = Vec::with_capacity(n_t);
-        for t in 0..n_t {
-            tt.push([ks.of(&cur, t * 9), ks.of(&cur, t * 9 + 3), ks.of(&cur, t * 9 + 6)]);
-        }
-        let p = &ks.p;
-        let mut half: FxMap<(usize, usize), usize> = FxMap::default();
+        let (tt, pv) = vert_ids(&cur);
+        let p = &pv;
+        let mut half: FxMap<u64, usize> = FxMap::default();
+        half.reserve(n_t * 3);
         let mut valence = vec![0u32; p.len()];
         for t in 0..n_t {
             for e in 0..3 {
-                half.insert((tt[t][e], tt[t][(e + 1) % 3]), t);
+                half.insert(hk(tt[t][e], tt[t][(e + 1) % 3]), t);
                 valence[tt[t][e]] += 1;
             }
         }
@@ -255,7 +292,7 @@ pub fn flip_folds(pos: &[f32]) -> Option<Vec<f32>> {
             let Some(nt) = unit(t) else { continue };
             for e in 0..3 {
                 let (a, b) = (tt[t][e], tt[t][(e + 1) % 3]);
-                let Some(&u) = half.get(&(b, a)) else { continue };
+                let Some(&u) = half.get(&hk(b, a)) else { continue };
                 if u == t || used[u] {
                     continue;
                 }
@@ -269,11 +306,11 @@ pub fn flip_folds(pos: &[f32]) -> Option<Vec<f32>> {
                     continue;
                 }
                 let big = if dt(raw(t), raw(t)) >= dt(raw(u), raw(u)) { nt } else { nu };
-                if half.contains_key(&(r1, r2)) || half.contains_key(&(r2, r1)) {
+                if half.contains_key(&hk(r1, r2)) || half.contains_key(&hk(r2, r1)) {
                     // шатёр: третий треугольник вершины a — с ребром r1→r2,
                     // у b — с ребром r2→r1
                     let mut done = false;
-                    for (v, w_edge, tri) in [(a, (r1, r2), [r1, r2, b]), (b, (r2, r1), [a, r2, r1])] {
+                    for (v, w_edge, tri) in [(a, hk(r1, r2), [r1, r2, b]), (b, hk(r2, r1), [a, r2, r1])] {
                         let Some(&w) = half.get(&w_edge) else { continue };
                         if valence[v] != 3 || w == t || w == u || used[w] || !tt[w].contains(&v) {
                             continue;
@@ -418,10 +455,33 @@ pub fn fold_gap(pos: &[f32]) -> Option<[f64; 3]> {
 /// плёнка нулевой толщины или вывернутый треугольник — изъян сетки.
 /// Клин: расходятся заметнее — честное тонкое лезвие материала (буква за
 /// краем цилиндра под 11°, вырез вдоль стенки с наклоном 0.03 мм).
+/// cos 3°: раствор пары меньше — загиб, больше — клин (`fold_kinds`)
+pub const FOLD_COS: f64 = 0.9986295347545738;
+
+/// Ворота по углу (заход 70): загиб — только если раствор пары меньше 3°
+/// (нормали навстречу точнее, чем cos 3°). Порог 0.01 мм абсолютный, и
+/// булева, нарезав честное лезвие на куски по 0.07 мм, делала из клина
+/// «загиб»: у FINAL лезвие высотой 33 мкм с раствором 6.6…7.7° на конце
+/// ребра, после зеркала — 4 загиба (final --seed 20 --first 8). Плёнка —
+/// грани в одной плоскости навстречу — даёт 0…2.3°.
 /// (загибы, клинья)
 pub fn fold_kinds(pos: &[f32]) -> (usize, usize) {
-    let mut edges: FxMap<(K, K), Vec<usize>> = FxMap::default();
-    let mut nn: Vec<Option<V3>> = Vec::new();
+    fold_scan(pos, None)
+}
+
+/// `foldTris(pos)`: треугольники, входящие хоть в одну пару загиба (те же
+/// правила, что у `fold_kinds`). Нужна свече `flip_fold_needles`
+pub fn fold_tris(pos: &[f32]) -> Vec<bool> {
+    let mut m = vec![false; pos.len() / 9];
+    fold_scan(pos, Some(&mut m));
+    m
+}
+
+fn fold_scan(pos: &[f32], mut mark: Option<&mut Vec<bool>>) -> (usize, usize) {
+    let (cid, _) = crate::cracks::corner_ids(pos);
+    let mut edges: FxMap<u64, Pair> = FxMap::default();
+    edges.reserve(pos.len() / 6);
+    let mut nn: Vec<Option<V3>> = Vec::with_capacity(pos.len() / 9);
     for t in 0..pos.len() / 9 {
         let o = t * 9;
         let f = |i: usize| pos[o + i] as f64;
@@ -436,15 +496,7 @@ pub fn fold_kinds(pos: &[f32]) -> (usize, usize) {
         } else {
             None
         });
-        for e in 0..3 {
-            let (o1, o2) = (o + e * 3, o + ((e + 1) % 3) * 3);
-            let k1 = key_of(pos[o1] as f64, pos[o1 + 1] as f64, pos[o1 + 2] as f64);
-            let k2 = key_of(pos[o2] as f64, pos[o2 + 1] as f64, pos[o2 + 2] as f64);
-            if k1 == k2 {
-                continue;
-            }
-            edges.entry(if k1 < k2 { (k1, k2) } else { (k2, k1) }).or_default().push(t);
-        }
+        edge_push(&mut edges, &cid, t);
     }
     // наибольшее расстояние вершин треугольника t до плоскости треугольника s
     let off = |t: usize, s: usize, ns: V3| -> f64 {
@@ -462,12 +514,18 @@ pub fn fold_kinds(pos: &[f32]) -> (usize, usize) {
         m
     };
     let (mut folds, mut wedges) = (0, 0);
-    for l in edges.values() {
-        if l.len() == 2 {
+    for e in edges.values() {
+        if e.2 == 2 {
+            let l = [e.0 as usize, e.1 as usize];
             if let (Some(a), Some(b)) = (nn[l[0]], nn[l[1]]) {
-                if a[0] * b[0] + a[1] * b[1] + a[2] * b[2] < -0.98 {
-                    if off(l[0], l[1], b) < 0.01 && off(l[1], l[0], a) < 0.01 {
+                let d = a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+                if d < -0.98 {
+                    if d < -FOLD_COS && off(l[0], l[1], b) < 0.01 && off(l[1], l[0], a) < 0.01 {
                         folds += 1;
+                        if let Some(m) = mark.as_deref_mut() {
+                            m[l[0]] = true;
+                            m[l[1]] = true;
+                        }
                     } else {
                         wedges += 1;
                     }
@@ -549,16 +607,14 @@ pub fn repair_fold_pairs(pos: &[f32], max_passes: usize) -> Result<Vec<f32>, Nee
     let mut cur = pos.to_vec();
     for _ in 0..max_passes {
         let n_t = cur.len() / 9;
-        let mut ks = Keys::new();
-        let mut tt: Vec<[usize; 3]> = Vec::with_capacity(n_t);
-        for t in 0..n_t {
-            tt.push([ks.of(&cur, t * 9), ks.of(&cur, t * 9 + 3), ks.of(&cur, t * 9 + 6)]);
-        }
-        let p = &ks.p;
-        let mut half: FxMap<(usize, usize), usize> = FxMap::default();
+        // номера вершин и полурёбра — числа (на зеркале FINAL вдвое быстрее)
+        let (tt, pv) = vert_ids(&cur);
+        let p = &pv;
+        let mut half: FxMap<u64, usize> = FxMap::default();
+        half.reserve(n_t * 3);
         for t in 0..n_t {
             for e in 0..3 {
-                half.insert((tt[t][e], tt[t][(e + 1) % 3]), t);
+                half.insert(hk(tt[t][e], tt[t][(e + 1) % 3]), t);
             }
         }
         let nrm = |t: usize| -> V3 {
@@ -588,14 +644,15 @@ pub fn repair_fold_pairs(pos: &[f32], max_passes: usize) -> Result<Vec<f32>, Nee
                 continue;
             }
             let nt = nrm(t);
-            let lt = js_hypot3(nt[0], nt[1], nt[2]);
-            if lt < 1e-12 {
-                continue;
-            }
+            // длина нормали — лениво: она нужна только соседу навстречу
+            // (скалярное произведение < 0; при ≥ 0 отношение ниже и так
+            // ≥ 0 > −0.98). Вырожденный t (длина < 1e-12) по-прежнему
+            // пропускается целиком — до этой точки он ничего не менял
+            let mut lt = -1.0f64;
             let mut e = 0;
             while e < 3 && !used[t] {
                 let (a, b) = (tt[t][e], tt[t][(e + 1) % 3]);
-                let Some(&u) = half.get(&(b, a)) else {
+                let Some(&u) = half.get(&hk(b, a)) else {
                     e += 1;
                     continue;
                 };
@@ -604,6 +661,16 @@ pub fn repair_fold_pairs(pos: &[f32], max_passes: usize) -> Result<Vec<f32>, Nee
                     continue;
                 }
                 let nu = nrm(u);
+                if nt[0] * nu[0] + nt[1] * nu[1] + nt[2] * nu[2] >= 0.0 {
+                    e += 1;
+                    continue;
+                }
+                if lt < 0.0 {
+                    lt = js_hypot3(nt[0], nt[1], nt[2]);
+                }
+                if lt < 1e-12 {
+                    break;
+                }
                 let lu = js_hypot3(nu[0], nu[1], nu[2]);
                 // Площадь напарника. Было 0.05 мм²: чинились только мелкие
                 // щепки, а булева зеркала отдавала сложенный лоскут 0.285 мм²
@@ -629,7 +696,7 @@ pub fn repair_fold_pairs(pos: &[f32], max_passes: usize) -> Result<Vec<f32>, Nee
                     if !on_seg(p[r], p[x], p[y]) {
                         continue;
                     }
-                    let Some(&w) = half.get(&(y, x)) else { break };
+                    let Some(&w) = half.get(&hk(y, x)) else { break };
                     if w == u || used[w] {
                         break;
                     }
@@ -857,6 +924,13 @@ mod tests {
         let wedge: Vec<f32> = vec![0., 0., 0., 10., 0., 0., 5., 5., 0., 10., 0., 0., 0., 0., 0., 5., 4., 0.5];
         assert_eq!(fold_kinds(&wedge), (0, 1));
         assert_eq!(folded_edge_count(&wedge), 1);
+        // мелкий кусок лезвия (заход 70): ребро 0.07 мм, третья вершина на
+        // 5 мкм выше — по порогу 0.01 мм «загиб», но раствор 5.7° — клин;
+        // плёнка того же размера (раствор 0°) — по-прежнему загиб
+        let piece: Vec<f32> = vec![0., 0., 0., 0.07, 0., 0., 0.035, 0.05, 0., 0.07, 0., 0., 0., 0., 0., 0.035, 0.05, 0.005];
+        assert_eq!(fold_kinds(&piece), (0, 1));
+        let film: Vec<f32> = vec![0., 0., 0., 0.07, 0., 0., 0.035, 0.05, 0., 0.07, 0., 0., 0., 0., 0., 0.035, 0.04, 0.];
+        assert_eq!(fold_kinds(&film), (1, 0));
     }
 
     #[test]

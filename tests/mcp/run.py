@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Интеграционные тесты ZeroCAD через MCP: команды агента и инструменты мыши
+"""Интеграционные тесты GraviCAD через MCP: команды агента и инструменты мыши
 (выдавливание, карман, фаска, текст) на настоящем редакторе в браузере.
 
 Нужны тестовый сервер и открытая вкладка его редактора: команды выполняет
@@ -767,6 +767,195 @@ def chamfer_on_slanted_roof_edge_has_no_fold():
         call('open_project', {'path': '2_clifford_shelf.zcad'})
         d = call('bevel_edges', {'points': [pt], 'size': 1, 'segments': 1})
         unfolded(d, 'chamfer at %r' % (pt,))
+
+
+@case
+def faces_and_edges_by_meaning():
+    # Выбор по смыслу (src/select.rs ↔ zcSelect): верх и рёбра без координат.
+    # Куб 20 + верх на 5 = 20×20×25; фаска 1 мм на четырёх вертикальных
+    # рёбрах снимает 4 × ½ × 25 = 50 мм³. Слова лежат в истории — edit_step
+    # (куб 30) находит верх и рёбра заново и совпадает с постройкой сразу
+    def build(n):
+        call('new_shape', {'shape': 'cube', 'size': n})
+        d = call('extrude_face', {'face': 'top', 'distance': 5})
+        s = d['selected']
+        assert s['face'] == 'top' and s['normal'] == [0, 0, 1] and s['faces_on_plane'] == 1, s
+        near(s['area_mm2'], n * n, 1e-3, 'top area'); near(s['point'][2], n, 1e-3, 'point on top')
+        near(d['volume_change_mm3'], 5 * n * n, 1e-3, 'top +5')
+        d = call('bevel_edges', {'edges': 'vertical', 'size': 1, 'segments': 1})
+        assert d['selected']['count'] == 4, d['selected']
+        near(d['volume_change_mm3'], -2 * (n + 5), 1e-3, 'four vertical chamfers')
+        d = call('bevel_edges', {'edges': 'top_rim', 'size': 1, 'segments': 4})
+        assert d['selected']['count'] == 8, d['selected']   # 4 стороны и 4 скоса фаски
+        unfolded(d, 'top rim')
+        return d
+    ref = build(30)['volume_mm3']
+    build(20)
+    h = call('get_history')
+    assert [s['args'].get('face') or s['args'].get('edges') for s in h['steps'][1:]] == ['top', 'vertical', 'top_rim'], h
+    d = call('edit_step', {'index': 0, 'args': {'size': 30}})
+    assert d['failed'] == [], d
+    near(d['volume_mm3'], ref, 1e-3, 'edit_step re-selects')
+    # круг на верху делит его на две области — берётся бо́льшая (кольцо)
+    call('new_shape', {'shape': 'cube', 'size': 30})
+    call('draw_circle', {'center': [15, 15, 30], 'normal': [0, 0, 1], 'radius': 6})
+    s = call('paint_face', {'face': 'top', 'filament': 2})['selected']
+    assert s['faces_on_plane'] == 2 and s['area_mm2'] > 700, s
+    for tool, args, msg in [('extrude_face', {'face': 'top', 'point': [1, 1, 30], 'distance': 1}, 'not both'),
+                            ('extrude_face', {'face': 'up', 'distance': 1}, 'face must be one of'),
+                            ('draw_line', {'face': 'top', 'a': [0, 0, 30], 'b': [5, 5, 30]}, 'not supported'),
+                            ('bevel_edges', {'edges': 'diagonal', 'size': 1}, 'edges must be one of')]:
+        try:
+            call(tool, args)
+            raise AssertionError(f'{tool} {args} must be refused')
+        except McpError as e:
+            assert msg in str(e), e
+
+
+@case
+def batch_runs_steps_and_stops_at_first_error():
+    # batch (src/agent.rs): шаги — тем же путём, что отдельные вызовы, каждый
+    # своим шагом истории; первая ошибка останавливает, сделанное остаётся
+    d = call('batch', {'steps': [
+        {'command': 'new_shape', 'args': {'shape': 'cube', 'size': 30}},
+        {'command': 'extrude_face', 'args': {'face': 'top', 'distance': 5}},
+        {'command': 'bevel_edges', 'args': {'edges': 'vertical', 'size': 2, 'segments': 1}}]})
+    st = d['steps']
+    assert [s['command'] for s in st] == ['new_shape', 'extrude_face', 'bevel_edges'], st
+    assert 'triangles' not in st[1]['result'] and 'triangles' in st[2]['result'], st   # коротко, последний полностью
+    near(st[1]['result']['volume_change_mm3'], 4500, 1e-3, 'top +5')
+    near(st[2]['result']['volume_mm3'], 30 * 30 * 35 - 4 * 2 * 35, 1e-3, 'chamfers')
+    closed(st[2]['result'], 'batch result')
+    h = call('get_history')
+    assert [s['command'] for s in h['steps']] == ['new_shape', 'extrude_face', 'bevel_edges'], h
+    v = st[2]['result']['volume_mm3']
+    # ошибка на втором шаге: первый остался, третий не выполнялся
+    try:
+        call('batch', {'steps': [
+            {'command': 'extrude_face', 'args': {'face': 'top', 'distance': 1}},
+            {'command': 'extrude_face', 'args': {'face': 'up', 'distance': 1}},
+            {'command': 'extrude_face', 'args': {'face': 'top', 'distance': 1}}]})
+        raise AssertionError('batch with a bad step must fail')
+    except McpError as e:
+        assert 'step 1 (extrude_face)' in str(e) and 'face must be one of' in str(e), e
+    near(call('get_state')['volume_mm3'], v + 1 * (30 * 30 - 4 * 2), 1e-3, 'first step kept, third not run')
+    # неизвестная команда — до первого шага, модель не тронута
+    n = len(call('get_history')['steps'])
+    for steps, msg in [([{'command': 'undo'}, {'command': 'no_such'}], 'no command no_such'),
+                       ([{'command': 'screenshot'}], 'can not run inside batch'),
+                       ([], 'steps is empty')]:
+        try:
+            call('batch', {'steps': steps})
+            raise AssertionError(f'{steps} must be refused')
+        except McpError as e:
+            assert msg in str(e), e
+    assert len(call('get_history')['steps']) == n
+
+
+@case
+def inspect_names_print_problems():
+    # inspect (core/src/inspect.rs): замечания для печати словами
+    call('new_shape', {'shape': 'cube', 'size': 20})
+    d = call('inspect')
+    assert d['printable'] and d['findings'] == [], d
+    near(d['checked']['footprint_mm2'], 400, 1e-3, 'footprint')
+    # стенка 0.5 мм, закрытая полость, потолок полости, стол меньше модели
+    call('new_shape', {'shape': 'cube', 'size': 30})
+    call('shell_body', {'thickness': 0.5})
+    d = call('inspect', {'bed': [25, 25, 25]})
+    kinds = {f['kind']: f for f in d['findings']}
+    assert set(kinds) == {'cavity', 'thin_wall', 'overhang', 'too_big'}, d
+    near(kinds['thin_wall']['thickness_mm'], 0.5, 1e-3, 'wall')
+    assert not d['printable'] and d['errors'] == 1, d
+    assert call('inspect', {'min_wall': 0.4})['warnings'] == 1   # стенка 0.5 уже не тонкая
+    # часть в воздухе и рука вбок
+    call('new_shape', {'shape': 'cube', 'size': 20})
+    call('add_frustum', {'from': [15, 10, 15], 'to': [35, 10, 15], 'r1': 3, 'r2': 3, 'operation': 'join'})
+    call('add_frustum', {'from': [10, 10, 25], 'to': [10, 10, 30], 'r1': 3, 'r2': 3, 'operation': 'join'})
+    d = call('inspect')
+    fl = [f for f in d['findings'] if f['kind'] == 'floating_part']
+    assert len(fl) == 1 and abs(fl[0]['gap_mm'] - 25) < 1e-3, d
+    assert any(f['kind'] == 'overhang' and f['angle_deg'] > 80 for f in d['findings']), d
+    # шар стоит на точке
+    call('new_shape', {'shape': 'sphere', 'size': 20})
+    assert any(f['kind'] == 'footprint' for f in call('inspect')['findings'])
+    # проверка — не шаг истории
+    h = call('get_history')['steps']
+    assert 'inspect' not in [s['command'] for s in h], h
+    for args, msg in [({'min_wall': -1}, 'min_wall must be'), ({'bed': [1, 2]}, 'bed must be'),
+                      ({'max_overhang_deg': 'x'}, 'must be a number')]:
+        try:
+            call('inspect', args)
+            raise AssertionError(f'{args} must be refused')
+        except McpError as e:
+            assert msg in str(e), e
+
+
+@case
+def drawn_circles_and_straight_tubes_are_round_faces():
+    # круг пишет цилиндр при draw_circle — стенка выреза или выдавливания
+    # ложится на него; прямой круглый участок add_sweep — цилиндр или конус
+    def rf():
+        return [(r['kind'], r['hole'], r.get('diameter', r.get('diameter1')), r['length'])
+                for r in call('get_state')['round_faces']]
+    call('new_shape', {'shape': 'cube', 'size': 40})
+    call('draw_circle', {'center': [20, 20, 40], 'normal': [0, 0, 1], 'radius': 5})
+    assert rf() == [], rf()                      # нарисован, но не вытянут
+    call('extrude_face', {'point': [20, 20, 40], 'distance': -8})
+    assert rf() == [('cylinder', True, 10, 8)], rf()
+    call('draw_circle', {'center': [0, 20, 20], 'normal': [-1, 0, 0], 'radius': 4})
+    call('extrude_face', {'point': [0, 20, 20], 'distance': 6})
+    assert ('cylinder', False, 8, 6) in rf(), rf()
+    call('new_shape', {'shape': 'cube', 'size': 10})
+    call('add_sweep', {'path': [[5, 5, 10], [5, 5, 20], [5, 5, 30]], 'radius': [3, 3, 2]})
+    r = call('get_state')['round_faces']
+    assert [x['kind'] for x in r] == ['cylinder', 'cone'], r
+    assert r[1]['diameter1'] == 6 and r[1]['diameter2'] == 4, r
+    call('add_sweep', {'path': [[-5, 5, 5], [15, 5, 5]], 'radius': 1.5, 'operation': 'cut'})
+    assert ('cylinder', True, 3, 10) in rf(), rf()
+    # колено трубы — не цилиндр (кольцо на изгибе наклонено), не пишется
+    call('new_shape', {'shape': 'cube', 'size': 10})
+    call('add_sweep', {'path': [[5, 5, 10], [5, 5, 30], [25, 5, 30]], 'radius': 3})
+    assert rf() == [], rf()
+
+
+@case
+def extruding_a_pocket_floor_fills_the_pocket_cleanly():
+    """Пункт 2 плана: дно кармана FINAL, выдавленное до края кармана и выше.
+    Стенки и низ призмы ложились ровно на стенки и дно кармана, булева
+    оставляла плёнку — 4 и 2 загиба, отказ. Теперь призма заходит в
+    материал на 0.01 мм (patch_wall_widen) — сетка чистая, объём = площадь x
+    высота (до 0.1 %: стенки кармана не строго отвесные)."""
+    for pt, n, dist in [([12.725, 229.0, 38.6038], [0, 1, 0], 5.68), ([8.94, 43.0, 30.5861], [0, -1, 0], 5.95)]:
+        call('import_3mf', {'path': 'tests/fixtures/bench_final.3mf'})
+        d = call('extrude_face', {'point': pt, 'normal': n, 'distance': dist})
+        closed(d, 'pocket floor extruded on FINAL')
+        assert d['folded_edges'] == 0, d
+        want = d['face_area_mm2'] * round(dist, 1)
+        assert abs(d['volume_change_mm3'] - want) < 0.001 * want, (d['volume_change_mm3'], want)
+
+
+@case
+def outline_round_and_chamfer_of_circles_are_round_faces():
+    # bevel_outline на круглой кромке (записанный цилиндр под ней): тор
+    # скругления, конус фаски
+    call('new_shape', {'shape': 'cylinder', 'size': 30, 'height': 20})
+    call('bevel_outline', {'point': [15, 15, 20], 'size': 2, 'segments': 4})
+    tor = [r for r in call('get_state')['round_faces'] if r['kind'] == 'torus']
+    assert len(tor) == 1 and tor[0]['fillet_radius'] == 2 and tor[0]['ring_diameter'] == 26, tor
+    near(tor[0]['center'][2], 18, 1e-3, 'tube centre 2 mm below the top')
+    call('new_shape', {'shape': 'cube', 'size': 40})
+    call('add_hole', {'point': [20, 20, 40], 'diameter': 12, 'through': True})
+    call('bevel_outline', {'point': [5, 5, 40], 'size': 1, 'segments': 1, 'outlines': 'holes'})
+    call('bevel_outline', {'point': [5, 5, 0], 'normal': [0, 0, -1], 'size': 1.5, 'segments': 3, 'outlines': 'holes'})
+    r = call('get_state')['round_faces']
+    cone = [x for x in r if x['kind'] == 'cone']
+    assert len(cone) == 1 and sorted([cone[0]['diameter1'], cone[0]['diameter2']]) == [12, 14], r
+    tor = [x for x in r if x['kind'] == 'torus']
+    assert len(tor) == 1 and tor[0]['fillet_radius'] == 1.5 and tor[0]['ring_diameter'] == 15, r
+    near(tor[0]['center'][2], 1.5, 1e-3, 'hole rim fillet 1.5 mm above the bottom')
+    hole = [x for x in r if x['kind'] == 'cylinder']
+    assert len(hole) == 1 and hole[0]['hole'] and hole[0]['diameter'] == 12, r
 
 
 @case
@@ -1611,7 +1800,9 @@ def folds_from_an_edit_are_healed_not_refused():
     d = call('extrude_face', {'point': [2.0, 211.5177, 53.6605], 'normal': [1.0, 0.0, 0.0], 'distance': 3.99})
     closed(d, 'face extruded on FINAL')
     assert d['folded_edges'] == 0, d
-    assert d['triangles'] == 60826, d
+    # 60828 с захода 70 (было 60826): ворота 3° — кусок лезвия FINAL больше
+    # не загиб, и лестница его не трогает
+    assert d['triangles'] == 60828, d
 
 
 @case
@@ -1644,7 +1835,8 @@ def an_edge_move_drops_the_end_slide_when_the_neighbour_is_too_narrow():
     d = call('move_edge', {'point': [2.0, 66.6805, 10.187], 'distance': 0.42, 'end': 'face'})
     closed(d, 'edge moved on FINAL')
     assert d['folded_edges'] == 0, d
-    assert d['triangles'] == 58472, d
+    # 58474 с захода 70 (было 58472): ворота 3° в признаке загиба
+    assert d['triangles'] == 58474, d
     near(d['volume_change_mm3'], 7.662, 0.001, 'FINAL edge move change')
 
 
@@ -1686,6 +1878,53 @@ def a_fold_from_a_fanned_face_is_retiled():
 
 
 @case
+def a_hole_as_deep_as_the_wall_goes_through_it():
+    """Заход 70: отверстие Ø5.6 глубиной 2 мм в наклонной стенке FINAL
+    толщиной 2 мм (стресс, зерно 900010). Дно ложилось на обратную сторону
+    стенки — плёнка нулевой толщины, 16 загибов. Теперь глухое отверстие,
+    чья глубина отличается от толщины стенки меньше чем на 0.01 мм, идёт
+    сквозь стенку (до середины зазора за ней, не дальше 0.5 мм)."""
+    call('import_3mf', {'path': 'tests/fixtures/bench_final.3mf'})
+    d = call('add_hole', {'point': [77.9462, 244.9564, 42.2737], 'normal': [0.1242, 0.9923, 0.0007], 'diameter': 5.6, 'depth': 2.0})
+    closed(d, 'hole through the FINAL wall')
+    assert d['folded_edges'] == 0, d
+    # стенка 2 мм насквозь, многоугольник вместо круга Ø5.6 (π·2.8²·2 = 49.26)
+    near(d['volume_change_mm3'], -46.283, 0.01, 'hole through the wall')
+
+
+@case
+def a_cut_face_off_the_grid_survives_a_second_mirror():
+    """Заход 70 (стресс, зерно 1900017): зеркало FINAL по y, срез по
+    x = 102.5051, зеркало по z. Грань среза лежит на x = 102.5051, вне сетки
+    0.001 мм; зеркало по z эту координату не трогает, но округляло её до
+    102.505 — отражённая грань среза шла в 0.1 мкм от исходной, и на
+    перекрытии выходила плёнка. Теперь нетронутая координата не
+    округляется; оставшуюся вывернутую дольку в плоскости среза (микроступенька
+    FINAL 25 мкм) снимает местная перепланировка: earcut на всём срезе (813
+    долек) давал вырожденные дольки, а кольца соседей загиба — чистую разбивку."""
+    call('import_3mf', {'path': 'tests/fixtures/bench_final.3mf'})
+    call('mirror_body', {'plane_point': [81.399, 27.6786, 30.8638], 'plane_normal': [0, 1, 0], 'mode': 'join'})
+    call('cut_plane', {'point': [102.5051, 239.0168, 0.0], 'normal': [1, 0, 0]})
+    d = call('mirror_body', {'plane_point': [2.0, 218.1554, 10.0675], 'plane_normal': [0, 0, 1], 'mode': 'join'})
+    closed(d, 'second mirror over an off-grid cut')
+    assert d['folded_edges'] == 0, d
+
+
+@case
+def a_mirror_on_a_face_plane_glues_the_face():
+    """Заход 70: зеркало по плоскости собственной фаски FINAL (стресс, зерно
+    1100018). Грань лежит в плоскости зеркала, отражение — на ней же,
+    навстречу: булева должна их склеить. Вершины грани округлены до 0.001 мм
+    и в одну плоскость не ложатся (до 1…2 мкм), отражение с округлением
+    расходилось с гранью — 10 загибов, плёнка. Теперь точка ближе 5 мкм к
+    плоскости зеркала остаётся где была."""
+    call('import_3mf', {'path': 'tests/fixtures/bench_final.3mf'})
+    d = call('mirror_body', {'plane_point': [108.0016, 78.546, 44.4513], 'plane_normal': [0.3785, 0.0, 0.9256], 'mode': 'join'})
+    closed(d, 'FINAL mirrored on its own chamfer')
+    assert d['folded_edges'] == 0, d
+
+
+@case
 def the_shelf_survives_a_mirror_and_a_text():
     """Три сбоя BROKEN из стресса (заход 53), все на эталоне FINAL.
 
@@ -1716,19 +1955,28 @@ def the_shelf_survives_a_mirror_and_a_text():
     closed(d, 'move with a copy')
     d = call('add_text', {'text': 'ZC', 'center': [88.0809, 83.2547, 2], 'normal': [0, 0, 1], 'height': 5.2, 'depth': 0.51})
     closed(d, 'raised text on the joined copies')
-    # глубина 0.51 больше не округляется до 0.5 (шаг 0.01): было 16.556
-    near(d['volume_change_mm3'], 16.722, 0.01, 'raised text volume')
+    # глубина 0.51 больше не округляется до 0.5 (шаг 0.01): было 16.556.
+    # С захода 70 буквы объединяются с телом булевой, и вросшие 0.5 мм в
+    # объём больше не идут: было 16.722 = 16.555 мм² × (0.51 + 0.5). Теперь
+    # 10.212 — больше, чем 16.555 × 0.51 = 8.443: часть букв стоит над
+    # проёмом в грани z = 2, и вросшая часть под ними — новый материал (на
+    # одном FINAL без копии 12.786). На кубе выходит ровно площадь × глубину
+    near(d['volume_change_mm3'], 10.212, 0.01, 'raised text volume')
 
     call('import_3mf', {'path': FINAL})
     d = call('transform_body', {'move': [-1.44, -4.06, 3.73], 'copies': 1})
     closed(d, 'move with a copy before the mirror')
     tris, vol = d['triangles'], d['volume_mm3']
-    assert (tris, d['open_edges']) == (112944, 0), d
+    # 112946 с захода 70 (было 112944): ворота 3° в признаке загиба
+    assert (tris, d['open_edges']) == (112946, 0), d
     d = call('mirror_body', {'plane_point': [108.3, 44.0712, 26.3668], 'plane_normal': [0, 0, 1], 'mode': 'join'})
     closed(d, 'mirror join on four shelf copies')
     assert d['folded_edges'] == 0, d
-    assert d['triangles'] == 192066, d
-    near(d['volume_mm3'], 294911.177, 0.01, 'four copies joined')
+    # 192086 / 294911.036 с захода 70 (было 192066 / 294911.177): ворота 3°
+    # в признаке загиба и плоскость зеркала по оси до 0.0005 мм —
+    # z = 26.3668 -> 26.367, отражение ложится на сетку без округления
+    assert d['triangles'] == 192086, d
+    near(d['volume_mm3'], 294911.036, 0.01, 'four copies joined')
     d = call('undo', {})
     assert (d['triangles'], d['undo_steps']) == (tris, 1), d
     near(d['volume_mm3'], vol, 0.001, 'undo after the mirror')
@@ -1781,7 +2029,7 @@ def main():
     a = ap.parse_args()
     URL = a.url
     if not a.yes:
-        print('These tests replace the model in the open ZeroCAD tab. Re-run with --yes.')
+        print('These tests replace the model in the open GraviCAD tab. Re-run with --yes.')
         return 2
     # тесты — только на тестовом сервере (ZEROCAD_TEST=1): у основного общий
     # сеанс пользователя, и тесты заменяли его модель тестовым кубом

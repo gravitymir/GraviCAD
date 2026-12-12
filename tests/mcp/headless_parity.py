@@ -241,6 +241,46 @@ def hard_of(headless, seq0=None):
 
 # цепочки: каждая начинается с new_shape
 CHAINS = [
+    # дно кармана FINAL выдавлено выше края: призма на 0.01 в стенки (обе стороны)
+    [('import_3mf', {'path': 'tests/fixtures/bench_final.3mf'}),
+     ('extrude_face', {'point': [12.725, 229.0, 38.6038], 'normal': [0, 1, 0], 'distance': 5.68}),
+     ('get_state', {})],
+    # тор и конус кромок bevel_outline по записанным цилиндрам
+    [('new_shape', {'shape': 'cylinder', 'size': 30, 'height': 20}),
+     ('bevel_outline', {'point': [15, 15, 20], 'size': 2, 'segments': 4}),
+     ('new_shape', {'shape': 'cube', 'size': 40}),
+     ('add_hole', {'point': [20, 20, 40], 'diameter': 12, 'through': True}),
+     ('bevel_outline', {'point': [5, 5, 40], 'size': 1, 'segments': 1, 'outlines': 'holes'}),
+     ('bevel_outline', {'point': [5, 5, 0], 'normal': [0, 0, -1], 'size': 1.5, 'segments': 3, 'outlines': 'holes'}),
+     ('get_state', {})],
+    # круглые грани нарисованных кругов и прямых труб (запись при
+    # draw_circle и add_sweep): round_faces в get_state должны совпасть
+    [('new_shape', {'shape': 'cube', 'size': 40}),
+     ('draw_circle', {'center': [20, 20, 40], 'normal': [0, 0, 1], 'radius': 5}),
+     ('cut_through', {'point': [20, 20, 40]}),
+     ('draw_circle', {'center': [0, 20, 20], 'normal': [-1, 0, 0], 'radius': 4}),
+     ('extrude_face', {'point': [0, 20, 20], 'distance': 6}),
+     ('add_sweep', {'path': [[10, 5, 40], [10, 5, 50], [10, 5, 60]], 'radius': [3, 3, 2]}),
+     ('add_sweep', {'path': [[-5, 35, 10], [45, 35, 10]], 'radius': 2, 'operation': 'cut'}),
+     ('get_state', {}), ('undo', {}), ('get_state', {})],
+    # inspect (core/src/inspect.rs): вкладка зовёт ядро в wasm, документ —
+    # то же ядро нативно; ответы должны совпасть целиком
+    [('new_shape', {'shape': 'cube', 'size': 30}),
+     ('shell_body', {'thickness': 0.5}), ('inspect', {'bed': [25, 25, 25]}),
+     ('new_shape', {'shape': 'cube', 'size': 20}),
+     ('add_frustum', {'from': [15, 10, 15], 'to': [35, 10, 15], 'r1': 3, 'r2': 3, 'operation': 'join'}),
+     ('add_frustum', {'from': [10, 10, 25], 'to': [10, 10, 30], 'r1': 3, 'r2': 3, 'operation': 'join'}),
+     ('inspect', {'min_wall': 1.2, 'max_overhang_deg': 50}),
+     ('new_shape', {'shape': 'sphere', 'size': 20}), ('inspect', {})],
+    # выбор по смыслу (src/select.rs ↔ zcSelect): верх, вертикальные рёбра,
+    # обвод верха, покраска и вырез по сторонам — без единой координаты
+    [('new_shape', {'shape': 'cube', 'size': 30}),
+     ('draw_circle', {'center': [15, 15, 30], 'normal': [0, 0, 1], 'radius': 6}),
+     ('extrude_face', {'face': 'top', 'distance': 4}),
+     ('bevel_edges', {'edges': 'vertical', 'size': 2, 'segments': 1}),
+     ('bevel_edges', {'edges': 'bottom_rim', 'size': 1, 'segments': 3}),
+     ('paint_face', {'face': 'left', 'filament': 3}),
+     ('extrude_face', {'face': 'right', 'distance': -2})],
     [('new_shape', {'shape': 'cube', 'size': 20}),
      ('add_frustum', {'from': [10, 10, -5], 'to': [10, 10, 25], 'r1': 6, 'r2': 6, 'segments': 24, 'operation': 'cut'}),
      ('add_frustum', {'from': [2, 3, 4], 'to': [18, 15, 22], 'r1': 4, 'r2': 7, 'segments': 16, 'operation': 'join'}),

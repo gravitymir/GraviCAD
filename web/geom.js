@@ -1,4 +1,4 @@
-// Ядро геометрии ZeroCAD: булевы и починка сетки. Тот же код грузят и
+// Ядро геометрии GraviCAD: булевы и починка сетки. Тот же код грузят и
 // страница (до app.js), и фоновый поток geom-worker.js, поэтому здесь нет
 // ни страницы, ни сцены. Функции работают с текущей сеткой через mesh
 // (mesh.geometry.attributes.position.array) и заменяют её через
@@ -494,7 +494,8 @@ function collapseShortEdges(pos, maxLen = 0.05, maxPasses = 6, maxDV = 0.02){
 // ab, ребра v–w ещё нет (сетка остаётся многообразной), новые треугольники
 // смотрят туда же, куда сосед, и оба толще щепки. За проход каждая вершина
 // участвует в одном перевороте; проходы — пока есть что переворачивать
-function flipNeedles(pos, hMax = 0.01, maxPasses = 12){
+// only — флаги треугольников pos: на первом проходе кандидаты только из них
+function flipNeedles(pos, hMax = 0.01, maxPasses = 12, only = null){
   let cur = pos;
   for(let pass = 0; pass < maxPasses; pass++){
     const nT = cur.length / 9, P = new Map(), T = new Array(nT);
@@ -520,6 +521,7 @@ function flipNeedles(pos, hMax = 0.01, maxPasses = 12){
     };
     const cand = [];
     T.forEach((k, t) => {
+      if(only && pass === 0 && !only[t]) return;
       if(k[0] === k[1] || k[1] === k[2] || k[0] === k[2]) return;
       const c = longest(k);
       if(c.h < hMax) cand.push(Object.assign(c, {t}));
@@ -553,6 +555,54 @@ function flipNeedles(pos, hMax = 0.01, maxPasses = 12){
     cur = out;
   }
   return cur;
+}
+// flipFoldNeedles — восьмая свеча лестницы (заход 70): переворот длинного
+// ребра только у игл (высота < 0.01 мм), которые сами входят в пару загиба,
+// один проход. Вершина на ребре стыка двух граней, округлённая до сетки
+// 0.001 мм, выходит за прямую стыка на доли микрона, и игла вдоль стыка
+// выворачивается навстречу соседу (final --seed 16 --first 11). null —
+// нечего переворачивать. Бит в бит с flip_fold_needles
+function flipFoldNeedles(pos){
+  const only = foldTris(pos);
+  if(!only.some(x => x)) return null;
+  const r = flipNeedles(pos, 0.01, 1, only);
+  return r === pos ? null : r;
+}
+// Сварка только вершин загнутых треугольников (foldTris): вершина уходит
+// в первую (по порядку треугольников) вершину загибов, отстоящую не дальше
+// eps по каждой оси, — во всей сетке. Остальные вершины не двигаются (в
+// отличие от weldVertices). Лечит «щель» объединения: копия прошла в 0.5–2
+// мкм от старых вершин, и между почти совпавшими парами осталась двойная
+// плёнка (зеркало final --seed 5 --first 9). null — загибов нет или ничего
+// не сварилось. Бит в бит с weld_fold_vertices (core/src/collinear.rs)
+function weldFoldVertices(pos, eps){
+  const only = foldTris(pos);
+  const f = Float32Array.from(pos), bits = new Uint32Array(f.buffer);
+  const key = o => bits[o] + ',' + bits[o+1] + ',' + bits[o+2];
+  const reps = [], map = new Map();
+  for(let t=0; t<only.length; t++){
+    if(!only[t]) continue;
+    for(let j=0;j<3;j++){
+      const o = t*9 + j*3, k = key(o);
+      if(map.has(k)) continue;
+      const v = [f[o], f[o+1], f[o+2]];
+      const r = reps.find(r => Math.abs(r[0] - v[0]) <= eps && Math.abs(r[1] - v[1]) <= eps && Math.abs(r[2] - v[2]) <= eps);
+      if(r) map.set(k, r); else { reps.push(v); map.set(k, v); }
+    }
+  }
+  const out = Float32Array.from(f), ob = new Uint32Array(out.buffer);
+  const rb = new Float32Array(3), rbb = new Uint32Array(rb.buffer);
+  let changed = false;
+  for(let o=0; o + 2 < out.length; o+=3){
+    const r = map.get(key(o));
+    if(!r) continue;
+    rb[0] = r[0]; rb[1] = r[1]; rb[2] = r[2];
+    if(rbb[0] !== ob[o] || rbb[1] !== ob[o+1] || rbb[2] !== ob[o+2]){
+      ob[o] = rbb[0]; ob[o+1] = rbb[1]; ob[o+2] = rbb[2];
+      changed = true;
+    }
+  }
+  return changed ? out : null;
 }
 // Ребро в 1 мкм, которое не схлопнуть: у его концов есть «третий общий сосед»,
 // и схлопывание отклоняется как опасное (порвало бы сетку). Но такое ребро
@@ -2459,8 +2509,17 @@ function flipFolds(pos){
 // неоднозначна: вершина уехала за дальнее ребро узкой грани (стенка толщиной
 // 0.4 мм). Там порчена не разбивка, а геометрия, и кусок
 // остаётся как был — пусть команда честно откажет.
+//
+// Исключение — волосок (заход 70): средняя ширина куска (площадь долек на
+// полупериметр петель) меньше 0.01 мм. Щепка-полоска, веер от вершины почти
+// на одной прямой с остальными: поворот FINAL на 30° округляет точки до
+// 0.001 мм и переворачивает часть долек. Замостить её нечем, она
+// выбрасывается целиком, шов зашивает healTJLoop за свечой.
 // Бит в бит с retile_folds (core/src/retile.rs)
-function retileFolds(pos){
+// local — седьмая свеча (заход 70): кусок, который целиком не замостить или
+// замостить только с вырожденными дольками, замащивается местно — загнутые
+// дольки и одно, два, три кольца соседей (как retile_folds_local)
+function retileFolds(pos, local){
   const nT = pos.length / 9;
   if(!nT) return null;
   const rk = x => Number.isNaN(x) ? 'NaN' : Math.round(x);
@@ -2512,27 +2571,35 @@ function retileFolds(pos){
     if(!isFolded[t]){ isFolded[t] = true; folded.push(t); }
   }
   if(!folded.length) return null;
-  const coord = new Map();
-  for(let t=0;t<nT;t++) for(let j=0;j<3;j++){
-    const o = t*9 + j*3;
-    if(!coord.has(KS[t][j])) coord.set(KS[t][j], [pos[o], pos[o+1], pos[o+2]]);
-  }
-  const drop = new Array(nT).fill(false), done = new Array(nT).fill(false);
-  const add = [];
-  let changed = false;
-  for(const seed of folded){
-    const gk = PK[seed];
-    if(gk === null || done[seed]) continue;
-    // кусок: связные по ребру треугольники той же плоскости
-    const comp = [seed];
-    done[seed] = true;
-    for(let i=0;i<comp.length;i++){
-      const t = comp[i];
-      for(let e=0;e<3;e++){
-        const a = KS[t][e], b = KS[t][(e+1)%3];
-        if(a === b) continue;
-        for(const s of owners.get(EK(a, b))) if(s !== t && !done[s] && PK[s] === gk){ done[s] = true; comp.push(s); }
+  // базис плоскости затравки и плоские координаты по карте coord (как to2s)
+  const basis = seed => {
+    const n = PN[seed], z = Math.abs(n[2]) < 0.9 ? [0,0,1] : [1,0,0];
+    let u = [z[1]*n[2] - z[2]*n[1], z[2]*n[0] - z[0]*n[2], z[0]*n[1] - z[1]*n[0]];
+    const ul = Math.sqrt(u[0]*u[0] + u[1]*u[1] + u[2]*u[2]), su = 1 / (ul === 0 ? 1 : ul);
+    u = [u[0]*su, u[1]*su, u[2]*su];
+    const v = [n[1]*u[2] - n[2]*u[1], n[2]*u[0] - n[0]*u[2], n[0]*u[1] - n[1]*u[0]];
+    return [u, v];
+  };
+  const area2 = p => { let s = 0; for(let i=0;i<p.length;i++){ const q = p[(i+1)%p.length]; s += p[i][0]*q[1] - q[0]*p[i][1]; } return s / 2; };
+  const inside = (p, poly) => {
+    let c = false;
+    for(let i=0;i<poly.length;i++){
+      const a = poly[i], b = poly[(i+1)%poly.length];
+      if((a[1] > p[1]) !== (b[1] > p[1])){
+        const x = a[0] + (p[1] - a[1]) / (b[1] - a[1]) * (b[0] - a[0]);
+        if(x > p[0]) c = !c;
       }
+    }
+    return c;
+  };
+  // замостить кусок comp заново: {tris, wantCcw, coord} | 'hair' | null
+  const tile = (comp, seed, allowHair) => {
+    // координата ключа — из долек самого куска (заход 70): в ячейке 0.001 мм
+    // бывают разные точные вершины (бит в бит с retile.rs)
+    const coord = new Map();
+    for(const t of comp) for(let j=0;j<3;j++){
+      const o = t*9 + j*3;
+      if(!coord.has(KS[t][j])) coord.set(KS[t][j], [pos[o], pos[o+1], pos[o+2]]);
     }
     // рёбра куска: сколько хозяев внутри куска
     const cnt = new Map();
@@ -2542,9 +2609,7 @@ function retileFolds(pos){
       const k = EK(a, b);
       cnt.set(k, (cnt.get(k) || 0) + 1);
     }
-    let bad = false;
-    for(const c of cnt.values()) if(c > 2){ bad = true; break; }
-    if(bad) continue;   // ребро у трёх долек — кусок не поверхность
+    for(const c of cnt.values()) if(c > 2) return null;   // ребро у трёх долек — кусок не поверхность
     // граница — в порядке обхода треугольников
     const border = [], seenE = new Set();
     for(const t of comp) for(let e=0;e<3;e++){
@@ -2555,14 +2620,13 @@ function retileFolds(pos){
       seenE.add(k);
       border.push([a, b]);
     }
-    if(!border.length) continue;
+    if(!border.length) return null;
     const adj = new Map(), starts = [], seenV = new Set();
     for(const [a, b] of border){
       for(const [x, y] of [[a, b], [b, a]]){ const L = adj.get(x); if(L) L.push(y); else adj.set(x, [y]); }
       for(const k of [a, b]) if(!seenV.has(k)){ seenV.add(k); starts.push(k); }
     }
-    for(const L of adj.values()) if(L.length !== 2){ bad = true; break; }
-    if(bad) continue;   // вершина с тремя границами — петли не разобрать
+    for(const L of adj.values()) if(L.length !== 2) return null;   // вершина с тремя границами
     const loops = [], onLoop = new Set();
     let broke = false;
     for(const start of starts){
@@ -2580,27 +2644,11 @@ function retileFolds(pos){
       if(broke) break;
       loops.push(lp);
     }
-    if(broke || !loops.length) continue;
+    if(broke || !loops.length) return null;
     // плоские координаты — тот же базис, что в healCoplanarOverlaps
-    const n = PN[seed], z = Math.abs(n[2]) < 0.9 ? [0,0,1] : [1,0,0];
-    let u = [z[1]*n[2] - z[2]*n[1], z[2]*n[0] - z[0]*n[2], z[0]*n[1] - z[1]*n[0]];
-    const ul = Math.sqrt(u[0]*u[0] + u[1]*u[1] + u[2]*u[2]), su = 1 / (ul === 0 ? 1 : ul);
-    u = [u[0]*su, u[1]*su, u[2]*su];
-    const v = [n[1]*u[2] - n[2]*u[1], n[2]*u[0] - n[0]*u[2], n[0]*u[1] - n[1]*u[0]];
+    const [u, v] = basis(seed);
     const to2 = k => { const q = coord.get(k); return [q[0]*u[0] + q[1]*u[1] + q[2]*u[2], q[0]*v[0] + q[1]*v[1] + q[2]*v[2]]; };
     const lp2 = loops.map(l => l.map(to2));
-    const area2 = p => { let s = 0; for(let i=0;i<p.length;i++){ const q = p[(i+1)%p.length]; s += p[i][0]*q[1] - q[0]*p[i][1]; } return s / 2; };
-    const inside = (p, poly) => {
-      let c = false;
-      for(let i=0;i<poly.length;i++){
-        const a = poly[i], b = poly[(i+1)%poly.length];
-        if((a[1] > p[1]) !== (b[1] > p[1])){
-          const x = a[0] + (p[1] - a[1]) / (b[1] - a[1]) * (b[0] - a[0]);
-          if(x > p[0]) c = !c;
-        }
-      }
-      return c;
-    };
     // кто в кого вложен: нечётная глубина — дыра
     const depth = lp2.map((l, i) => lp2.filter((o, j) => j !== i && inside(l[0], o)).length);
     // куда смотрит кусок: знак суммы площадей его долек в этой плоскости
@@ -2626,7 +2674,23 @@ function retileFolds(pos){
         newTris.push([all[f[0]], all[f[1]], all[f[2]]]);
       }
     }
-    if(!ok || !newTris.length) continue;
+    // волосок: кусок нулевой ширины (средняя ширина — площадь долек на
+    // полупериметр петель — меньше 0.01 мм) выбрасывается целиком, шов
+    // зашивает healTJLoop за свечой (бит в бит с retile_folds)
+    const hair = () => {
+      let a = 0;
+      for(const t of comp){
+        const a0 = to2(KS[t][0]), b0 = to2(KS[t][1]), c0 = to2(KS[t][2]);
+        a += Math.abs((b0[0]-a0[0])*(c0[1]-a0[1]) - (b0[1]-a0[1])*(c0[0]-a0[0])) / 2;
+      }
+      let per = 0;
+      for(const l of lp2) for(let i=0;i<l.length;i++){
+        const x = l[i], y = l[(i+1)%l.length];
+        per += Math.sqrt((y[0]-x[0])*(y[0]-x[0]) + (y[1]-x[1])*(y[1]-x[1]));
+      }
+      return per > 0 && a / (per / 2) < 0.01;
+    };
+    if(!ok || !newTris.length) return allowHair && hair() ? 'hair' : null;
     // площадь замощения против площади петель
     let got = 0;
     for(const t of newTris){
@@ -2638,14 +2702,73 @@ function retileFolds(pos){
       const a = Math.abs(area2(lp2[i]));
       if(depth[i] % 2 === 0) want += a; else want -= a;
     }
-    if(Math.abs(got - want) > 1e-9 + 1e-6 * Math.abs(want)) continue;
-    for(const t of comp) drop[t] = true;
+    if(Math.abs(got - want) > 1e-9 + 1e-6 * Math.abs(want)) return allowHair && hair() ? 'hair' : null;
+    // вырожденные дольки (|u×v| < 1e-6, как в openEdgeCount): такой кусок
+    // сначала пробуют местной заплаткой, не вышло — берут как раньше
+    // (бит в бит с retile.rs); пропуск вершин на прямой законен
+    let degen = false;
     for(const t of newTris){
+      const a = coord.get(t[0]), b = coord.get(t[1]), c = coord.get(t[2]);
+      const ux = b[0]-a[0], uy = b[1]-a[1], uz = b[2]-a[2];
+      const vx = c[0]-a[0], vy = c[1]-a[1], vz = c[2]-a[2];
+      if(Math.hypot(uy*vz - uz*vy, uz*vx - ux*vz, ux*vy - uy*vx) < 1e-6){ degen = true; break; }
+    }
+    return {tris: newTris, wantCcw, coord, degen};
+  };
+  const drop = new Array(nT).fill(false), done = new Array(nT).fill(false);
+  const add = [];
+  const put = (part, r, seed) => {
+    for(const t of part) drop[t] = true;
+    const [u, v] = basis(seed);
+    const to2 = k => { const q = r.coord.get(k); return [q[0]*u[0] + q[1]*u[1] + q[2]*u[2], q[0]*v[0] + q[1]*v[1] + q[2]*v[2]]; };
+    for(const t of r.tris){
       const a = to2(t[0]), b = to2(t[1]), c = to2(t[2]);
       const ccw = (b[0]-a[0])*(c[1]-a[1]) - (b[1]-a[1])*(c[0]-a[0]) >= 0;
-      for(const j of (ccw === wantCcw ? [0,1,2] : [0,2,1])){
-        const q = coord.get(t[j]);
+      for(const j of (ccw === r.wantCcw ? [0,1,2] : [0,2,1])){
+        const q = r.coord.get(t[j]);
         add.push(q[0], q[1], q[2]);
+      }
+    }
+  };
+  let changed = false;
+  for(const seed of folded){
+    const gk = PK[seed];
+    if(gk === null || done[seed]) continue;
+    // кусок: связные по ребру треугольники той же плоскости
+    const comp = [seed];
+    done[seed] = true;
+    for(let i=0;i<comp.length;i++){
+      const t = comp[i];
+      for(let e=0;e<3;e++){
+        const a = KS[t][e], b = KS[t][(e+1)%3];
+        if(a === b) continue;
+        for(const s of owners.get(EK(a, b))) if(s !== t && !done[s] && PK[s] === gk){ done[s] = true; comp.push(s); }
+      }
+    }
+    const r = tile(comp, seed, true);
+    if(r === 'hair') for(const t of comp) drop[t] = true;
+    else if(r && (!r.degen || !local)) put(comp, r, seed);
+    else if(!local) continue;
+    else {
+      // местная заплатка (заход 70): загнутые дольки куска и одно, два, три
+      // кольца соседей по ребру внутри куска — по номерам; только чистая
+      const inc = new Set(comp);
+      let sub = comp.filter(t => isFolded[t]), took = false;
+      for(let ring=0;ring<3;ring++){
+        const ins = new Set(sub), grow = sub.slice();
+        for(const t of sub) for(let e=0;e<3;e++){
+          const a = KS[t][e], b = KS[t][(e+1)%3];
+          if(a === b) continue;
+          for(const s of owners.get(EK(a, b))) if(inc.has(s) && !ins.has(s)){ ins.add(s); grow.push(s); }
+        }
+        grow.sort((x, y) => x - y);
+        sub = grow;
+        if(sub.length >= comp.length) break;
+        const rs = tile(sub, seed, false);
+        if(rs && rs !== 'hair' && !rs.degen){ put(sub, rs, seed); took = true; break; }
+      }
+      if(!took){
+        if(r) put(comp, r, seed); else continue;
       }
     }
     changed = true;
@@ -2691,15 +2814,26 @@ function retileFolds(pos){
 // загибы, а healTJLoop и cleanupMesh за ней зашивают и рёбра: 192066
 // треугольников, 294911.177 мм³, открытых 0.
 //
+// Седьмая свеча — из захода 70: retileFolds(pos, true) замащивает местно
+// кусок, который целиком не замостить или замостить только с вырожденными
+// дольками (срез FINAL после зеркала, final --seed 19 --first 17).
+// Восьмая — flipFoldNeedles: вывернутая игла вдоль ребра стыка двух граней
+// (final --seed 16 --first 11)
+// Девятая — weldFoldVertices(0.003): «щель» объединения, двойная плёнка
+// между вершинами, разошедшимися на 0.5–2 мкм (final --seed 5 --first 9)
+//
 // Зовут импорт, выдавливание, правки граней и рёбер
 // (список FOLD_GUARD в zcExec) и переносы тела
 // (бит в бит с fix_folds в doc.rs)
 function fixFolds(){
-  for(let pass=0; pass<3; pass++){
+  // до шести проходов, каждый обязан убавить загибы (как fix_folds).
+  // Счёт принятой свечи — счёт сетки следующего прохода (не пересчитываем)
+  let got = null;
+  for(let pass=0; pass<6; pass++){
     const keep = mesh.geometry.attributes.position.array.slice();
-    const f0 = foldKinds(keep)[0];
+    const f0 = got ? got[0] : foldKinds(keep)[0];
     if(!f0) return;
-    const o0 = openEdgeCount(), n0 = nonManifoldEdgeCount(), v0 = meshVolumeOf(keep);
+    const o0 = got ? got[1] : openEdgeCount(), n0 = got ? got[2] : nonManifoldEdgeCount(), v0 = got ? got[3] : meshVolumeOf(keep);
     const tol = 0.05 > Math.abs(v0) * 1e-5 ? 0.05 : Math.abs(v0) * 1e-5;
     const same = m => m.length === keep.length && m.every((x, i) => x === keep[i]);
     const cands = [
@@ -2711,13 +2845,21 @@ function fixFolds(){
       () => { const m = flipNeedles(keep, 0.05, 12); if(!m) return false; setMeshFromArray(m); cleanupMesh(); return true; },
       () => { if(!weldVertices(0.003)) return false; cleanupMesh(); return true; },
       () => { const m = retileFolds(keep); if(!m) return false; setMeshFromArray(m); healTJLoop(42); cleanupMesh(); return true; },
+      () => { const m = retileFolds(keep, true); if(!m) return false; setMeshFromArray(m); healTJLoop(42); cleanupMesh(); return true; },
+      () => { const m = flipFoldNeedles(keep); if(!m) return false; setMeshFromArray(m); cleanupMesh(); return true; },
+      () => { const m = weldFoldVertices(keep, 0.003); if(!m) return false; setMeshFromArray(m); cleanupMesh(); return true; },
     ];
     let ok = false;
     for(const c of cands){
       setMeshFromArray(keep);
       if(!c()) continue;
       const m = mesh.geometry.attributes.position.array;
-      if(foldKinds(m)[0] < f0 && openEdgeCount() <= o0 && nonManifoldEdgeCount() <= n0 && Math.abs(meshVolumeOf(m) - v0) <= tol){ ok = true; break; }
+      const f = foldKinds(m)[0];
+      if(f >= f0) continue;
+      const o = openEdgeCount(); if(o > o0) continue;
+      const n = nonManifoldEdgeCount(); if(n > n0) continue;
+      const v = meshVolumeOf(m);
+      if(Math.abs(v - v0) <= tol){ ok = true; got = [f, o, n, v]; break; }
     }
     if(!ok){ setMeshFromArray(keep); return; }
   }
@@ -2770,7 +2912,7 @@ function foldGap(pos){
   }
   return null;
 }
-function foldKinds(pos){
+function foldKinds(pos, mark = null){
   const edges = new Map(), N = [];
   const a = new THREE.Vector3(), b = new THREE.Vector3(), c = new THREE.Vector3();
   for(let t=0;t<pos.length/9;t++){
@@ -2796,11 +2938,26 @@ function foldKinds(pos){
     }
     return m;
   };
+  // ворота по углу (заход 70): загиб — только при растворе меньше 3°, иначе
+  // нарезанное булевой честное лезвие (FINAL: 6.6…7.7°) считалось загибом
+  // по абсолютному порогу 0.01 мм (бит в бит с fold_kinds, FOLD_COS)
+  const FOLD_COS = 0.9986295347545738;
   let folds = 0, wedges = 0;
-  for(const L of edges.values()) if(L.length === 2 && N[L[0]] && N[L[1]] && N[L[0]].dot(N[L[1]]) < -0.98){
-    if(off(L[0], L[1], N[L[1]]) < 0.01 && off(L[1], L[0], N[L[0]]) < 0.01) folds++; else wedges++;
+  for(const L of edges.values()) if(L.length === 2 && N[L[0]] && N[L[1]]){
+    const d = N[L[0]].dot(N[L[1]]);
+    if(d >= -0.98) continue;
+    if(d < -FOLD_COS && off(L[0], L[1], N[L[1]]) < 0.01 && off(L[1], L[0], N[L[0]]) < 0.01){
+      folds++;
+      if(mark){ mark[L[0]] = true; mark[L[1]] = true; }
+    } else wedges++;
   }
   return [folds, wedges];
+}
+// треугольники, входящие хоть в одну пару загиба (как fold_tris)
+function foldTris(pos){
+  const m = new Array(pos.length / 9).fill(false);
+  foldKinds(pos, m);
+  return m;
 }
 // «Плавник»: две иглы (высота над длинной стороной < 0.001 мм) на общем
 // ребре, сложенные друг на друга (нормали навстречу, как в foldedEdgeCount),

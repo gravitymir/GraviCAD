@@ -21,11 +21,54 @@
 //! область неоднозначна: вершина уехала за дальнее ребро узкой грани
 //! (стенка толщиной 0.4 мм). Там порчена не разбивка, а геометрия,
 //! и кусок остаётся как был — пусть команда честно откажет.
+//!
+//! Исключение — волосок (заход 70): кусок, средняя ширина которого (площадь
+//! долек на полупериметр петель) меньше 0.01 мм. Это щепка-полоска, веер от
+//! вершины почти на одной прямой с остальными; поворот на 30° округляет
+//! точки до 0.001 мм, и часть долек переворачивается (FINAL, поворот
+//! вокруг z: 14 долек на z = 6 шириной 5 мкм, 3 загиба). Замостить его
+//! нечем — контур лежит сам на себе, — и он выбрасывается целиком; шов
+//! зашивает `heal_tj_loop` за свечой. Стенку 0.4 мм это не задевает:
+//! ворота по ширине в сорок раз уже.
 
 use crate::{key_of, triangulate_shape, FxMap};
 
 type K = (i64, i64, i64);
 type P2 = [f64; 2];
+
+/// исход замощения куска
+enum Tile {
+    /// дольки, обход, координаты, есть ли вырожденные
+    Ok(Vec<[K; 3]>, bool, FxMap<K, [f64; 3]>, bool),
+    Hair,
+    Fail,
+}
+
+/// Хозяева ребра в порядке обхода: первые два — на месте, остальные (ребро
+/// у трёх и больше) — в хвосте. Карта «пара троек i64 → вектор» на срезе
+/// FINAL (235 тысяч треугольников) строилась 0.1 с — половина свечи
+#[derive(Default)]
+struct Own {
+    two: [u32; 2],
+    n: u32,
+    more: Vec<u32>,
+}
+impl Own {
+    fn push(&mut self, t: usize) {
+        if self.n < 2 {
+            self.two[self.n as usize] = t as u32;
+        } else {
+            self.more.push(t as u32);
+        }
+        self.n += 1;
+    }
+    fn len(&self) -> usize {
+        self.n as usize
+    }
+    fn iter(&self) -> impl Iterator<Item = usize> + '_ {
+        (0..self.n as usize).map(|i| if i < 2 { self.two[i] as usize } else { self.more[i - 2] as usize })
+    }
+}
 
 /// `Math.round` для ключа плоскости; NaN — отдельное значение
 #[inline]
@@ -60,6 +103,20 @@ fn inside(p: P2, poly: &[P2]) -> bool {
 
 /// `None` — сетка не изменилась (загибов нет или ни один кусок не взят).
 pub fn retile_folds(pos: &[f32]) -> Option<Vec<f32>> {
+    retile_folds_with(pos, false)
+}
+
+/// `retileFolds(pos, true)` — седьмая свеча лестницы (заход 70): кусок, который
+/// целиком не замостить или замостить только с вырожденными дольками,
+/// замащивается местно — загнутые дольки и одно, два, три кольца соседей
+/// внутри куска. Шестая свеча (`retile_folds`) остаётся как была: на зеркале
+/// полки с четырьмя копиями именно полное замощение с `heal_tj_loop` за ним
+/// зашивает 12 открытых рёбер булевой, а местное их не трогает
+pub fn retile_folds_local(pos: &[f32]) -> Option<Vec<f32>> {
+    retile_folds_with(pos, true)
+}
+
+fn retile_folds_with(pos: &[f32], local: bool) -> Option<Vec<f32>> {
     let n_t = pos.len() / 9;
     if n_t == 0 {
         return None;
@@ -105,15 +162,17 @@ pub fn retile_folds(pos: &[f32]) -> Option<Vec<f32>> {
         pnrm.push([cx, cy, cz]);
         orient.push(up);
     }
-    // рёбра: пара ключей -> треугольники (не больше двух нам и нужно)
-    let mut owners: FxMap<(K, K), Vec<usize>> = FxMap::default();
+    // рёбра: номера вершин (те же ключи, `corner_ids`) -> треугольники
+    let (cid, _) = crate::cracks::corner_ids(pos);
+    let ek = |t: usize, e: usize| crate::cracks::ek2(cid[t * 3 + e], cid[t * 3 + (e + 1) % 3]);
+    let mut owners: FxMap<u64, Own> = FxMap::default();
+    owners.reserve(n_t * 3 / 2);
     for t in 0..n_t {
         for e in 0..3 {
-            let (a, b) = (ks[t][e], ks[t][(e + 1) % 3]);
-            if a == b {
+            if cid[t * 3 + e] == cid[t * 3 + (e + 1) % 3] {
                 continue;
             }
-            owners.entry(if a < b { (a, b) } else { (b, a) }).or_default().push(t);
+            owners.entry(ek(t, e)).or_default().push(t);
         }
     }
     // треугольники со строгим загибом — в порядке треугольников и рёбер
@@ -136,11 +195,11 @@ pub fn retile_folds(pos: &[f32]) -> Option<Vec<f32>> {
             if a == b {
                 continue;
             }
-            let l = &owners[&(if a < b { (a, b) } else { (b, a) })];
+            let l = &owners[&ek(t, e)];
             if l.len() != 2 {
                 continue;
             }
-            let u = if l[0] == t { l[1] } else { l[0] };
+            let u = if l.two[0] as usize == t { l.two[1] as usize } else { l.two[0] as usize };
             let (Some(na), Some(nb)) = (nn[t], nn[u]) else { continue };
             if na[0] * nb[0] + na[1] * nb[1] + na[2] * nb[2] >= -0.98 {
                 continue;
@@ -157,46 +216,33 @@ pub fn retile_folds(pos: &[f32]) -> Option<Vec<f32>> {
     if folded.is_empty() {
         return None;
     }
-    // координата по ключу — первое появление (как Map в JS)
-    let mut coord: FxMap<K, [f64; 3]> = FxMap::default();
-    for t in 0..n_t {
-        for j in 0..3 {
-            let o = t * 9 + j * 3;
-            coord.entry(ks[t][j]).or_insert([p(o), p(o + 1), p(o + 2)]);
-        }
-    }
-    let mut drop = vec![false; n_t];
-    let mut done = vec![false; n_t];
-    let mut add: Vec<f32> = Vec::new();
-    let mut changed = false;
-    for &seed in &folded {
-        let Some(gk) = pkey[seed] else { continue };
-        if done[seed] {
-            continue;
-        }
-        // кусок: связные по ребру треугольники той же плоскости
-        let mut comp: Vec<usize> = vec![seed];
-        done[seed] = true;
-        let mut i = 0;
-        while i < comp.len() {
-            let t = comp[i];
-            i += 1;
-            for e in 0..3 {
-                let (a, b) = (ks[t][e], ks[t][(e + 1) % 3]);
-                if a == b {
-                    continue;
-                }
-                for &s in &owners[&(if a < b { (a, b) } else { (b, a) })] {
-                    if s != t && !done[s] && pkey[s] == Some(gk) {
-                        done[s] = true;
-                        comp.push(s);
-                    }
-                }
+    // плоские координаты куска с затравкой seed — тот же базис, что в coplanar.rs
+    let to2s = |seed: usize, coord: &FxMap<K, [f64; 3]>, k: &K| -> P2 {
+        let n = pnrm[seed];
+        let z = if n[2].abs() < 0.9 { [0.0, 0.0, 1.0] } else { [1.0, 0.0, 0.0] };
+        let mut u = [z[1] * n[2] - z[2] * n[1], z[2] * n[0] - z[0] * n[2], z[0] * n[1] - z[1] * n[0]];
+        let ul = (u[0] * u[0] + u[1] * u[1] + u[2] * u[2]).sqrt();
+        let s = 1.0 / if ul == 0.0 { 1.0 } else { ul };
+        u = [u[0] * s, u[1] * s, u[2] * s];
+        let v = [n[1] * u[2] - n[2] * u[1], n[2] * u[0] - n[0] * u[2], n[0] * u[1] - n[1] * u[0]];
+        let q = coord[k];
+        [q[0] * u[0] + q[1] * u[1] + q[2] * u[2], q[0] * v[0] + q[1] * v[1] + q[2] * v[2]]
+    };
+    let tile = |comp: &[usize], seed: usize, allow_hair: bool| -> Tile {
+        // координата ключа — из долек самого куска (заход 70): в ячейке
+        // 0.001 мм бывают разные точные вершины, и координата первого
+        // появления по всей сетке ставила новым долькам чужую точку — рёбра
+        // с соседями расходились (срез FINAL после зеркала: 62 открытых)
+        let mut coord: FxMap<K, [f64; 3]> = FxMap::default();
+        for &t in comp {
+            for j in 0..3 {
+                let o = t * 9 + j * 3;
+                coord.entry(ks[t][j]).or_insert([p(o), p(o + 1), p(o + 2)]);
             }
         }
         // рёбра куска: сколько хозяев внутри куска
         let mut cnt: FxMap<(K, K), usize> = FxMap::default();
-        for &t in &comp {
+        for &t in comp {
             for e in 0..3 {
                 let (a, b) = (ks[t][e], ks[t][(e + 1) % 3]);
                 if a == b {
@@ -206,12 +252,12 @@ pub fn retile_folds(pos: &[f32]) -> Option<Vec<f32>> {
             }
         }
         if cnt.values().any(|&c| c > 2) {
-            continue; // ребро у трёх долек — кусок не поверхность, мимо
+            return Tile::Fail; // ребро у трёх долек — кусок не поверхность, мимо
         }
         // граница — в порядке обхода треугольников
         let mut border: Vec<(K, K)> = Vec::new();
         let mut seen_e: FxMap<(K, K), bool> = FxMap::default();
-        for &t in &comp {
+        for &t in comp {
             for e in 0..3 {
                 let (a, b) = (ks[t][e], ks[t][(e + 1) % 3]);
                 if a == b {
@@ -225,7 +271,7 @@ pub fn retile_folds(pos: &[f32]) -> Option<Vec<f32>> {
             }
         }
         if border.is_empty() {
-            continue;
+            return Tile::Fail;
         }
         let mut adj: FxMap<K, Vec<K>> = FxMap::default();
         let mut starts: Vec<K> = Vec::new();
@@ -240,7 +286,7 @@ pub fn retile_folds(pos: &[f32]) -> Option<Vec<f32>> {
             }
         }
         if adj.values().any(|v| v.len() != 2) {
-            continue; // вершина с тремя границами — петли не разобрать
+            return Tile::Fail; // вершина с тремя границами — петли не разобрать
         }
         // петли
         let mut on_loop: FxMap<K, bool> = FxMap::default();
@@ -272,7 +318,7 @@ pub fn retile_folds(pos: &[f32]) -> Option<Vec<f32>> {
             loops.push(lp);
         }
         if broke || loops.is_empty() {
-            continue;
+            return Tile::Fail;
         }
         // плоские координаты — тот же базис, что в coplanar.rs
         let n = pnrm[seed];
@@ -293,7 +339,7 @@ pub fn retile_folds(pos: &[f32]) -> Option<Vec<f32>> {
             .collect();
         // куда смотрит кусок: знак суммы площадей его долек в этой плоскости
         let mut s2 = 0.0f64;
-        for &t in &comp {
+        for &t in comp {
             let (a, b, c) = (to2(&ks[t][0]), to2(&ks[t][1]), to2(&ks[t][2]));
             s2 += (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
         }
@@ -330,8 +376,27 @@ pub fn retile_folds(pos: &[f32]) -> Option<Vec<f32>> {
                 break;
             }
         }
+        // волосок: кусок нулевой ширины (средняя ширина — площадь долек на
+        // полупериметр петель — меньше 0.01 мм, допуск загиба) — замостить
+        // его нечем, контур сам на себе. Такой кусок выбрасывается целиком,
+        // а шов зашивает healTJLoop за свечой: края волоска — те же линии
+        let hair = || {
+            let mut a = 0.0f64;
+            for &t in comp {
+                let (a0, b0, c0) = (to2(&ks[t][0]), to2(&ks[t][1]), to2(&ks[t][2]));
+                a += ((b0[0] - a0[0]) * (c0[1] - a0[1]) - (b0[1] - a0[1]) * (c0[0] - a0[0])).abs() / 2.0;
+            }
+            let mut per = 0.0f64;
+            for l in &lp2 {
+                for i in 0..l.len() {
+                    let (x, y) = (l[i], l[(i + 1) % l.len()]);
+                    per += ((y[0] - x[0]) * (y[0] - x[0]) + (y[1] - x[1]) * (y[1] - x[1])).sqrt();
+                }
+            }
+            per > 0.0 && a / (per / 2.0) < 0.01
+        };
         if !ok || new_tris.is_empty() {
-            continue;
+            return if allow_hair && hair() { Tile::Hair } else { Tile::Fail };
         }
         // площадь замощения против площади петель: не сошлась — контур сам
         // себя пересекает, область неоднозначна, кусок не трогаем
@@ -350,18 +415,129 @@ pub fn retile_folds(pos: &[f32]) -> Option<Vec<f32>> {
             }
         }
         if (got - want).abs() > 1e-9 + 1e-6 * want.abs() {
-            continue;
+            return if allow_hair && hair() { Tile::Hair } else { Tile::Fail };
         }
-        for &t in &comp {
+        // вырожденные дольки (заход 70; |u×v| < 1e-6, как в openEdgeCount):
+        // их рёбра считаются открытыми — earcut на большом срезе FINAL с
+        // микроступеньками давал 62 таких ребра (final --seed 19 --first 17).
+        // Такой кусок сначала пробуют местной заплаткой, а не вышло — берут
+        // как раньше (cleanupMesh за свечой часть их убирает: зеркало полки
+        // на четырёх копиях). Пропуск вершин на прямой законен — Т-стыки
+        // зашивает healTJLoop
+        let mut degen = false;
+        for t in &new_tris {
+            let (a, b, c) = (coord[&t[0]], coord[&t[1]], coord[&t[2]]);
+            let (ux, uy, uz) = (b[0] - a[0], b[1] - a[1], b[2] - a[2]);
+            let (vx, vy, vz) = (c[0] - a[0], c[1] - a[1], c[2] - a[2]);
+            if crate::js_hypot3(uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx) < 1e-6 {
+                degen = true;
+                break;
+            }
+        }
+        Tile::Ok(new_tris, want_ccw, coord, degen)
+    };
+    let put = |part: &[usize], new_tris: Vec<[K; 3]>, want_ccw: bool, coord: &FxMap<K, [f64; 3]>, seed: usize, drop: &mut Vec<bool>, add: &mut Vec<f32>| {
+        for &t in part {
             drop[t] = true;
         }
         for t in new_tris {
-            let (a, b, c) = (to2(&t[0]), to2(&t[1]), to2(&t[2]));
+            let (a, b, c) = (to2s(seed, coord, &t[0]), to2s(seed, coord, &t[1]), to2s(seed, coord, &t[2]));
             let ccw = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]) >= 0.0;
             let order = if ccw == want_ccw { [0, 1, 2] } else { [0, 2, 1] };
             for j in order {
                 let q = coord[&t[j]];
                 add.extend_from_slice(&[q[0] as f32, q[1] as f32, q[2] as f32]);
+            }
+        }
+    };
+    let mut drop = vec![false; n_t];
+    let mut done = vec![false; n_t];
+    let mut add: Vec<f32> = Vec::new();
+    let mut changed = false;
+    for &seed in &folded {
+        let Some(gk) = pkey[seed] else { continue };
+        if done[seed] {
+            continue;
+        }
+        // кусок: связные по ребру треугольники той же плоскости
+        let mut comp: Vec<usize> = vec![seed];
+        done[seed] = true;
+        let mut i = 0;
+        while i < comp.len() {
+            let t = comp[i];
+            i += 1;
+            for e in 0..3 {
+                let (a, b) = (ks[t][e], ks[t][(e + 1) % 3]);
+                if a == b {
+                    continue;
+                }
+                for s in owners[&ek(t, e)].iter() {
+                    if s != t && !done[s] && pkey[s] == Some(gk) {
+                        done[s] = true;
+                        comp.push(s);
+                    }
+                }
+            }
+        }
+        let full = tile(&comp, seed, true);
+        let clean = matches!(full, Tile::Ok(_, _, _, d) if !d || !local);
+        if let Tile::Hair = full {
+            for &t in &comp {
+                drop[t] = true;
+            }
+        } else if clean {
+            if let Tile::Ok(tris, w, c, _) = full {
+                put(&comp, tris, w, &c, seed, &mut drop, &mut add);
+            }
+        } else if !local {
+            continue;
+        } else {
+            // местная заплатка (заход 70): загнутые дольки куска и одно,
+            // два, три кольца соседей по ребру внутри куска — по номерам;
+            // только чистая, без вырожденных долек
+            let mut inc: FxMap<usize, bool> = FxMap::default();
+            for &t in &comp {
+                inc.insert(t, true);
+            }
+            let mut sub: Vec<usize> = comp.iter().copied().filter(|&t| is_folded[t]).collect();
+            let mut took = false;
+            for _ in 0..3 {
+                let mut ins: FxMap<usize, bool> = FxMap::default();
+                for &t in &sub {
+                    ins.insert(t, true);
+                }
+                let mut grow = sub.clone();
+                for &t in &sub {
+                    for e in 0..3 {
+                        let (a, b) = (ks[t][e], ks[t][(e + 1) % 3]);
+                        if a == b {
+                            continue;
+                        }
+                        for s in owners[&ek(t, e)].iter() {
+                            if inc.contains_key(&s) && !ins.contains_key(&s) {
+                                ins.insert(s, true);
+                                grow.push(s);
+                            }
+                        }
+                    }
+                }
+                grow.sort_unstable();
+                sub = grow;
+                if sub.len() >= comp.len() {
+                    break;
+                }
+                if let Tile::Ok(tris, w, c, false) = tile(&sub, seed, false) {
+                    put(&sub, tris, w, &c, seed, &mut drop, &mut add);
+                    took = true;
+                    break;
+                }
+            }
+            if !took {
+                if let Tile::Ok(tris, w, c, true) = full {
+                    put(&comp, tris, w, &c, seed, &mut drop, &mut add);
+                } else {
+                    continue;
+                }
             }
         }
         changed = true;
@@ -423,6 +599,24 @@ mod tests {
         }
         assert!(zc_folds(&pos) > 0, "зонд обязан давать загиб");
         assert!(retile_folds(&pos).is_none(), "самопересекающийся контур трогать нельзя");
+    }
+
+    /// Волосок (заход 70): веер от (10, 0) на точки почти на той же прямой —
+    /// полоска шириной 4 мкм, средняя точка по другую сторону хорды. Замостить
+    /// нечем, кусок выбрасывается целиком (шов зашивает heal_tj_loop)
+    #[test]
+    fn a_hairline_piece_is_dropped() {
+        let apex = [10.0, 0.0];
+        let pts: Vec<[f64; 2]> = vec![[0.0, 0.004], [1.0, 0.0], [2.0, 0.004], [3.0, 0.004]];
+        let mut pos: Vec<f32> = Vec::new();
+        for i in 0..pts.len() - 1 {
+            for q in [apex, pts[i], pts[i + 1]] {
+                pos.extend_from_slice(&[q[0] as f32, q[1] as f32, 0.0]);
+            }
+        }
+        assert!(zc_folds(&pos) > 0, "зонд обязан давать загиб");
+        let out = retile_folds(&pos).expect("волосок обязан уйти");
+        assert!(out.is_empty(), "от волоска остались {} треугольников", out.len() / 9);
     }
 
     fn zc_folds(m: &[f32]) -> usize {

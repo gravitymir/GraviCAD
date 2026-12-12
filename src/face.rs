@@ -511,6 +511,18 @@ pub fn prism_range(pos: &[f32], tris: &[usize], n: V3, lo: f64, hi: f64) -> Vec<
 /// buildPatchPrismRange(pos, tris, n, lo, hi, moved): вершины контура
 /// сдвинуты на `moved` (ключ вершины → сдвиг)
 pub fn prism_range_moved(pos: &[f32], tris: &[usize], n: V3, lo: f64, hi: f64, moved: &HashMap<K, V3>) -> Vec<[V3; 3]> {
+    prism_levels(pos, tris, n, Lv::Off(lo), Lv::Off(hi), moved)
+}
+
+/// Высота низа или верха призмы: отступ по n от каждой вершины или
+/// плоскость dot(p, n) = L (граница ступеней у неплоского дна кармана)
+#[derive(Clone, Copy)]
+pub enum Lv {
+    Off(f64),
+    At(f64),
+}
+
+pub fn prism_levels(pos: &[f32], tris: &[usize], n: V3, lo: Lv, hi: Lv, moved: &HashMap<K, V3>) -> Vec<[V3; 3]> {
     let mv = |o: usize| -> V3 {
         let p = at(pos, o);
         match moved.get(&key_at(pos, o)) {
@@ -518,8 +530,12 @@ pub fn prism_range_moved(pos: &[f32], tris: &[usize], n: V3, lo: f64, hi: f64, m
             None => p,
         }
     };
-    let l = |p: V3| adds(p, n, lo);
-    let u = |p: V3| adds(p, n, hi);
+    let lv = |p: V3, h: Lv| match h {
+        Lv::Off(x) => adds(p, n, x),
+        Lv::At(x) => adds(p, n, x - dot(p, n)),
+    };
+    let l = |p: V3| lv(p, lo);
+    let u = |p: V3| lv(p, hi);
     let mut out = Vec::new();
     for &t in tris {
         let (a, b, c) = (mv(t * 9), mv(t * 9 + 3), mv(t * 9 + 6));
@@ -550,7 +566,48 @@ fn unit(v: V3) -> V3 {
 /// контуром стенка вверх или та же плоскость (линия), контур не двигается.
 /// Пусто — двигать нечего или сдвиг вывернул бы треугольник области.
 pub fn patch_air_widen(pos: &[f32], tris: &[usize], n: V3, eps: f64) -> HashMap<K, V3> {
-    let none = HashMap::new();
+    patch_widen(pos, tris, n, eps, false)
+}
+
+/// patchWallWiden: то же, но сдвиг туда, где за ребром контура стенка вверх
+/// (дно кармана): призма выдавливания заходит в стенки на `eps`, а не ложится
+/// на них плёнкой
+pub fn patch_wall_widen(pos: &[f32], tris: &[usize], n: V3, eps: f64) -> HashMap<K, V3> {
+    patch_widen(pos, tris, n, eps, true)
+}
+
+/// patchWallTop: докуда по n поднимаются стенки за контуром (дно кармана):
+/// луч из стенки чуть за серединой каждого ребра контура со стенкой вверх,
+/// наименьший уровень выхода из тела (dot(p, n)). `None` — таких рёбер нет
+pub fn patch_wall_top(pos: &[f32], tris: &[usize], n: V3) -> Option<f64> {
+    let (b, eo) = widen_edges(pos, tris, n, true);
+    let mut top: Option<f64> = None;
+    for (i, (_, _, a, q)) in b.iter().enumerate() {
+        let (o, w) = eo[i];
+        if !w {
+            continue;
+        }
+        let m = [(a[0] + q[0]) * 0.5 + o[0] * 0.005 + n[0] * 1e-4,
+                 (a[1] + q[1]) * 0.5 + o[1] * 0.005 + n[1] * 1e-4,
+                 (a[2] + q[2]) * 0.5 + o[2] * 0.005 + n[2] * 1e-4];
+        let mut hit: Option<f64> = None;
+        for t in 0..pos.len() / 9 {
+            if let Some(d) = ray_tri(m, n, at(pos, t * 9), at(pos, t * 9 + 3), at(pos, t * 9 + 6)) {
+                if d > 0.0 && hit.map_or(true, |h| d < h) {
+                    hit = Some(d);
+                }
+            }
+        }
+        if let Some(h) = hit {
+            let h = dot(m, n) + h;
+            top = Some(top.map_or(h, |t| t.min(h)));
+        }
+    }
+    top
+}
+
+/// рёбра контура области, наружу от каждого и «за ним воздух» (или стенка вверх)
+fn widen_edges(pos: &[f32], tris: &[usize], n: V3, wall: bool) -> (Vec<(K, K, V3, V3)>, Vec<(V3, bool)>) {
     let inpatch: HashSet<usize> = tris.iter().copied().collect();
     let mut dir: HashMap<(K, K), usize> = HashMap::new();
     for t in 0..pos.len() / 9 {
@@ -562,23 +619,26 @@ pub fn patch_air_widen(pos: &[f32], tris: &[usize], n: V3, eps: f64) -> HashMap<
         }
     }
     let b = boundary(pos, tris);
-    // наружу от каждого ребра контура и «за ним воздух»
     let mut eo: Vec<(V3, bool)> = Vec::with_capacity(b.len());
-    let mut any = false;
     for (k1, k2, a, q) in &b {
         let o = unit(cross(sub(*q, *a), n));
         let air = match dir.get(&(*k2, *k1)) {
             Some(&t) => {
                 let (p0, p1, p2) = (at(pos, t * 9), at(pos, t * 9 + 3), at(pos, t * 9 + 6));
                 let m = unit(cross(sub(p1, p0), sub(p2, p0)));
-                dot(m, o) > 0.3
+                if wall { dot(m, o) < -0.3 } else { dot(m, o) > 0.3 }
             }
             None => false,
         };
-        any |= air;
         eo.push((o, air));
     }
-    if !any {
+    (b, eo)
+}
+
+fn patch_widen(pos: &[f32], tris: &[usize], n: V3, eps: f64, wall: bool) -> HashMap<K, V3> {
+    let none = HashMap::new();
+    let (b, eo) = widen_edges(pos, tris, n, wall);
+    if !eo.iter().any(|e| e.1) {
         return none;
     }
     // вершина: входящее и выходящее ребро контура

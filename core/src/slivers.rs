@@ -533,6 +533,25 @@ pub fn collapse_short_edges(pos: &[f32], max_len: f64, max_passes: usize, max_dv
 /// Как и схлопывание — на месте: позиции вершин не меняются, у треугольника
 /// длинное ребро и высота считаются один раз, новые идут в конец списка
 pub fn flip_needles(pos: &[f32], h_max: f64, max_passes: usize) -> Option<Vec<f32>> {
+    flip_needles_in(pos, h_max, max_passes, None)
+}
+
+/// `flipFoldNeedles(pos)` — восьмая свеча лестницы (заход 70): переворот
+/// длинного ребра только у игл (высота < 0.01 мм), которые сами входят в пару
+/// загиба, один проход. Вершина на ребре стыка двух граней, округлённая до
+/// сетки 0.001 мм, выходит за прямую стыка на доли микрона, и игла вдоль
+/// стыка выворачивается навстречу соседу по грани (final --seed 16
+/// --first 11: две такие иглы, 3 загиба). `flip_needles` по всей сетке
+/// переворачивает и чужие иглы — там 43 загиба вместо 3
+pub fn flip_fold_needles(pos: &[f32]) -> Option<Vec<f32>> {
+    let only = crate::afterbool::fold_tris(pos);
+    if !only.iter().any(|&x| x) {
+        return None;
+    }
+    flip_needles_in(pos, 0.01, 1, Some(&only))
+}
+
+fn flip_needles_in(pos: &[f32], h_max: f64, max_passes: usize, only: Option<&[bool]>) -> Option<Vec<f32>> {
     let m = keyed(pos);
     let p = &m.p;
     let nv = p.len();
@@ -563,7 +582,7 @@ pub fn flip_needles(pos: &[f32], h_max: f64, max_passes: usize) -> Option<Vec<f3
         let h = height(b);
         if h < h_max { Some((b.0, b.1, b.2, h)) } else { None }
     };
-    let mut nd: Vec<Option<(u32, u32, u32, f64)>> = tris.iter().map(|&k| needle(k)).collect();
+    let mut nd: Vec<Option<(u32, u32, u32, f64)>> = tris.iter().enumerate().map(|(t, &k)| if only.is_none_or(|o| o[t]) { needle(k) } else { None }).collect();
     let mut changed = false;
     let mut off = vec![0u32; nv + 1];
     let mut fill: Vec<u32> = vec![0; nv];
@@ -988,6 +1007,38 @@ pub fn tidy_slivers(before: &[f32], max_len: f64, lock: &Lock) -> Option<Vec<f32
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // общий случай для ядра и node (flip_fold_needles.test.js): игла (A B C)
+    // вдоль ребра стыка B–C, вершина A на 0.4 мкм за прямой стыка — вывернута
+    // на обе соседки по грани z = 0 (2 загиба); за B–C вертикальная грань.
+    // Отдельно правильная игла в той же плоскости — её свеча не трогает
+    fn fold_needle_case() -> Vec<f32> {
+        let (a, b, c, f, w) = ([1f32, -0.0004, 0.], [0f32, 0., 0.], [2f32, 0., 0.], [1f32, 1., 0.], [1f32, 0., -1.]);
+        let (p0, p1, p2, p3) = ([10f32, 0., 0.], [12f32, 0., 0.], [11f32, 0.0004, 0.], [11f32, -1., 0.]);
+        let mut pos = Vec::new();
+        for tri in [[b, a, f], [a, c, f], [a, b, c], [c, b, w], [p0, p1, p2], [p1, p0, p3]] {
+            for v in tri {
+                pos.extend_from_slice(&v);
+            }
+        }
+        pos
+    }
+
+    #[test]
+    fn folded_needle_on_a_crease_is_flipped() {
+        let pos = fold_needle_case();
+        assert_eq!(crate::afterbool::fold_kinds(&pos).0, 2);
+        let r = flip_fold_needles(&pos).expect("flipped");
+        assert_eq!(r.len(), 6 * 9);
+        assert_eq!(crate::afterbool::fold_kinds(&r).0, 0);
+        // правильная игла на месте (выжившие — в прежнем порядке)
+        assert_eq!(&r[18..36], &pos[36..54]);
+        assert!(flip_fold_needles(&r).is_none());
+        // новые треугольники — в конце, как у flipFoldNeedles
+        assert_eq!(&r[36..], &[1f32, -0.0004, 0., 0., 0., 0., 1., 0., -1., 1., -0.0004, 0., 1., 0., -1., 2., 0., 0.]);
+        // а flip_needles переворачивает и её
+        assert_ne!(&flip_needles(&pos, 0.01, 1).unwrap()[18..36], &pos[36..54]);
+    }
 
     fn no_lock() -> Lock {
         Lock::new(Vec::new(), &[])

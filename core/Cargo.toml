@@ -2,7 +2,7 @@
 name = "zc_core"
 version = "0.1.0"
 edition = "2024"
-description = "Ядро геометрии ZeroCAD на Rust: те же функции, что web/geom.js, бит в бит"
+description = "Ядро геометрии GraviCAD на Rust: те же функции, что web/geom.js, бит в бит"
 
 # Отдельный крейт со своей папкой сборки: сервер (корневой крейт) остаётся
 # на чистом std и его сборка не трогает WebAssembly
