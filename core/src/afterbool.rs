@@ -803,6 +803,63 @@ pub fn solid_bool_finish(out: &[f32], lock: &Lock) -> Result<Vec<f32>, NeedJs> {
     Ok(best.0)
 }
 
+/// Отступ от рамки инструмента, за которым булева тела не касается
+pub const LOCAL_MARGIN: f64 = 1.0;
+
+/// Хвост булевой, который не трогает тело вдали от инструмента.
+///
+/// Сначала обычный хвост (`solid_bool_finish`). Если загибов (не клиньев) в
+/// нём не больше, чем было в теле, — он и ответ. Иначе: треугольники тела, рамка которых не
+/// заходит в рамку инструмента с отступом `LOCAL_MARGIN`, булева не меняла —
+/// берём их из тела как были, а остальное — из обычного хвоста. Сварка
+/// микрорёбер и уборка щепок идут по всей сетке и сплющивали в плёнку
+/// микронные щепки вдали от места операции: зеркало FINAL по наклонной
+/// плоскости, затем отверстие на другом конце модели — 20 загибов на сотах
+/// дна. Сшитое берём, только если оно замкнуто, без рёбер на три грани,
+/// загибов в нём меньше и объём тот же, что у самой булевой.
+pub fn solid_bool_finish_local(out: &[f32], body: &[f32], lo: V3, hi: V3, lock: &Lock) -> Result<Vec<f32>, NeedJs> {
+    let full = solid_bool_finish(out, lock)?;
+    let ff = fold_kinds(&full).0;
+    if ff == 0 || ff <= fold_kinds(body).0 {
+        return Ok(full);
+    }
+    let m = LOCAL_MARGIN;
+    let (blo, bhi) = ([lo[0] - m, lo[1] - m, lo[2] - m], [hi[0] + m, hi[1] + m, hi[2] + m]);
+    let near = |t: &[f32]| -> bool {
+        (0..3).all(|i| {
+            let (a, b, c) = (t[i] as f64, t[3 + i] as f64, t[6 + i] as f64);
+            a.max(b).max(c) >= blo[i] && a.min(b).min(c) <= bhi[i]
+        })
+    };
+    let mut spliced: Vec<f32> = Vec::with_capacity(full.len());
+    let mut far = 0usize;
+    for t in body.chunks_exact(9) {
+        if !near(t) {
+            spliced.extend_from_slice(t);
+            far += 1;
+        }
+    }
+    if far == 0 {
+        return Ok(full);
+    }
+    for t in full.chunks_exact(9) {
+        if near(t) {
+            spliced.extend_from_slice(t);
+        }
+    }
+    let fs = fold_kinds(&spliced).0;
+    let (vo, vs) = (volume(out), volume(&spliced));
+    if fs >= ff || open_edge_count(&spliced) > 0 || non_manifold_edge_count(&spliced) > 0 {
+        return Ok(full);
+    }
+    // объём сверяем с самой булевой, а не с хвостом: хвост по всей сетке и
+    // объём вдали менял
+    if (vs - vo).abs() > 0.05f64.max(vo.abs() * 1e-5) {
+        return Ok(full);
+    }
+    Ok(spliced)
+}
+
 /// Хвост `bevelRoundCore` для одного порядка: `arr` — тело после булевых,
 /// округлённое до 0.001 мм. `healAfterBool`, затем уборка вершин на прямых —
 /// откат, если она открыла рёбра, дала рёбра на три грани или сдвинула объём.

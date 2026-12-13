@@ -854,6 +854,19 @@ fn apply_solid(d: &mut Doc, tris: Vec<[V3; 3]>, op: &str) -> Result<(Vec<(&'stat
     apply_solid_r(d, tris, op, true)
 }
 /// то же; round = false — инструмент без округления до 0.001 мм
+/// Хвост булевой, не трогающий тело вдали от инструмента (рамка `tool`) —
+/// как solidBoolMesh во вкладке
+fn bool_finish_local(out: &[f32], body: &[f32], tool: &[f64], lock: &zc_core::Lock) -> Result<Vec<f32>, zc_core::NeedJs> {
+    let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+    for p in tool.chunks_exact(3) {
+        for i in 0..3 {
+            lo[i] = lo[i].min(p[i]);
+            hi[i] = hi[i].max(p[i]);
+        }
+    }
+    zc_core::solid_bool_finish_local(out, body, lo, hi, lock)
+}
+
 fn apply_solid_r(d: &mut Doc, mut tris: Vec<[V3; 3]>, op: &str, round: bool) -> Result<(Vec<(&'static str, Json)>, bool), String> {
     // zcSolidPrep: обход по знаку объёма, затем копии pattern
     let mut vol = 0.0;
@@ -913,7 +926,7 @@ fn apply_solid_r(d: &mut Doc, mut tris: Vec<[V3; 3]>, op: &str, round: bool) -> 
         if out.is_empty() {
             return Err("the result is empty".into());
         }
-        new_mesh = zc_core::solid_bool_finish(&out, &d.lock()).map_err(|_| "the repair after the boolean failed".to_string())?;
+        new_mesh = bool_finish_local(&out, &d.mesh, &tool, &d.lock()).map_err(|_| "the repair after the boolean failed".to_string())?;
         engine = true;
         d.last_bool = used;
     }
@@ -3408,7 +3421,7 @@ fn add_text(d: &mut Doc, a: &Json) -> Result<Json, String> {
                 // контура (как catch → undo(true) у placeTextAt)
                 let joined = zc_core::bool_auto(&body, &tool, zc_core::Op::Union)
                     .map_err(|_| "could not triangulate an intersected triangle".to_string())
-                    .and_then(|(out, used)| zc_core::solid_bool_finish(&out, &d.lock()).map(|m| (m, used)).map_err(|_| "the repair after the boolean failed".to_string()));
+                    .and_then(|(out, used)| bool_finish_local(&out, &d.mesh, &tool, &d.lock()).map(|m| (m, used)).map_err(|_| "the repair after the boolean failed".to_string()));
                 match joined {
                     Ok((m, used)) => {
                         d.mesh = m;

@@ -19489,7 +19489,16 @@ const ZC_COMMANDS = {
       if(typeof a.data_base64 !== 'string') throw new Error('path is required');
       const bin = atob(a.data_base64), u8 = new Uint8Array(bin.length);
       for(let i=0;i<bin.length;i++) u8[i] = bin.charCodeAt(i);
-      const opened = await import3MF(u8.buffer, a.name || 'model.3mf');
+      // прежняя история к новому файлу не относится (как d.hist.clear() на
+      // сервере): проект внутри 3MF загрузит свою, чужая сетка начнётся с
+      // base. Иначе повторный импорт той же модели оставлял старую запись
+      // base («model without a recipe» вместо «imported 3MF») — сверка
+      // вкладки с сервером изредка расходилась на первой цепочке
+      const hist0 = zcHist, fp0 = zcHistFp;
+      zcHist = []; zcHistFp = null;
+      let opened;
+      try{ opened = await import3MF(u8.buffer, a.name || 'model.3mf'); }
+      catch(err){ zcHist = hist0; zcHistFp = fp0; throw err; }
       return Object.assign({opened, lines: guides.length}, zcSummary());
     }
   },

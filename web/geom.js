@@ -3018,9 +3018,19 @@ function solidBoolMesh(pos, tris, op, round){
   if(!out) out = meshBoolean(body, tool, bop);
   if(!out.length) throw new Error('the result is empty');
   if(geomRustOn()){ // весь ремонт после булевой — один вызов ядра, бит в бит
+    // хвост не трогает тело вдали от инструмента: тело и рамка инструмента
+    // едут в ядро вместе с результатом (solid_bool_finish_local)
     geomCoreGuides();
-    const r = geomCoreRun('zc_solid_bool_finish', out);
-    if(geomCore.exports.zc_stat() === 0){
+    const X = geomCore.exports;
+    const lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity];
+    for(const t of tool) for(const v of t){
+      lo[0] = Math.min(lo[0], v.x); lo[1] = Math.min(lo[1], v.y); lo[2] = Math.min(lo[2], v.z);
+      hi[0] = Math.max(hi[0], v.x); hi[1] = Math.max(hi[1], v.y); hi[2] = Math.max(hi[2], v.z);
+    }
+    const bp = X.zc_body(pos.length); // может нарастить память — вид сразу
+    new Float32Array(X.memory.buffer, bp, pos.length).set(pos);
+    const r = geomCoreRun('zc_solid_bool_finish_local', out, lo.concat(hi));
+    if(X.zc_stat() === 0){
       setMeshFromArray(r || new Float32Array(0));
       return mesh.geometry.attributes.position.array;
     }
@@ -3126,7 +3136,7 @@ function geomCoreRun(fn, pos, arg){
   const X = geomCore.exports;
   const p = X.zc_in(pos.length);
   new Float32Array(X.memory.buffer, p, pos.length).set(pos);
-  const n = arg === undefined ? X[fn]() : X[fn](arg);
+  const n = arg === undefined ? X[fn]() : Array.isArray(arg) ? X[fn](...arg) : X[fn](arg);
   if(!n) return null;
   return new Float32Array(X.memory.buffer, X.zc_out(), n).slice();
 }

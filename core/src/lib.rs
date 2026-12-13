@@ -28,7 +28,7 @@
 //! выбранный движок с запасным `mesh_boolean` (manifold_bool.rs).
 
 mod afterbool;
-pub use afterbool::{bevel_finish, drop_needle_fins, flip_folds, fold_gap, fold_kinds, fold_tris, folded_edge_count, repair_fold_pairs, resolve_degenerate, solid_bool_finish, tidy_after_bool};
+pub use afterbool::{bevel_finish, drop_needle_fins, flip_folds, fold_gap, fold_kinds, fold_tris, folded_edge_count, repair_fold_pairs, resolve_degenerate, solid_bool_finish, solid_bool_finish_local, tidy_after_bool, LOCAL_MARGIN};
 mod boolean;
 pub mod jsmath;
 pub mod jspow;
@@ -894,6 +894,7 @@ mod ffi {
         static IN: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
         static OUT: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
         static SEG: RefCell<Vec<f64>> = const { RefCell::new(Vec::new()) };
+        static BODY: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
         static STAT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
 
@@ -1026,6 +1027,35 @@ mod ffi {
     pub extern "C" fn zc_solid_bool_finish() -> usize {
         let (lock, _) = seg_guides();
         match IN.with(|b| super::solid_bool_finish(&b.borrow(), &lock)) {
+            Ok(v) => {
+                STAT.with(|c| c.set(0));
+                put(Some(v))
+            }
+            Err(_) => {
+                STAT.with(|c| c.set(1));
+                put(None)
+            }
+        }
+    }
+
+    // тело до булевой для zc_solid_bool_finish_local
+    #[unsafe(no_mangle)]
+    pub extern "C" fn zc_body(len: usize) -> *mut f32 {
+        BODY.with(|b| {
+            let mut b = b.borrow_mut();
+            b.clear();
+            b.resize(len, 0.0);
+            b.as_mut_ptr()
+        })
+    }
+
+    // хвост solidBoolMesh, не трогающий тело вдали от инструмента: IN —
+    // результат булевой, BODY — тело до неё, рамка инструмента — аргументами
+    #[unsafe(no_mangle)]
+    pub extern "C" fn zc_solid_bool_finish_local(x0: f64, y0: f64, z0: f64, x1: f64, y1: f64, z1: f64) -> usize {
+        let (lock, _) = seg_guides();
+        let r = IN.with(|b| BODY.with(|body| super::solid_bool_finish_local(&b.borrow(), &body.borrow(), [x0, y0, z0], [x1, y1, z1], &lock)));
+        match r {
             Ok(v) => {
                 STAT.with(|c| c.set(0));
                 put(Some(v))
