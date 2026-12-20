@@ -28,7 +28,7 @@
 //! выбранный движок с запасным `mesh_boolean` (manifold_bool.rs).
 
 mod afterbool;
-pub use afterbool::{bevel_finish, drop_needle_fins, flip_folds, fold_gap, fold_kinds, fold_tris, folded_edge_count, repair_fold_pairs, resolve_degenerate, solid_bool_finish, solid_bool_finish_local, tidy_after_bool, LOCAL_MARGIN};
+pub use afterbool::{bevel_finish, drop_needle_fins, flip_folds, fold_gap, fold_kinds, fold_tris, fold_window, folded_edge_count, repair_fold_pairs, resolve_degenerate, solid_bool_finish, solid_bool_finish_local, tidy_after_bool, LOCAL_MARGIN};
 mod boolean;
 pub mod jsmath;
 pub mod jspow;
@@ -43,7 +43,7 @@ pub use chord::{split_chords, split_mesh_by_chord};
 mod collinear;
 mod cracks;
 pub use cracks::{non_manifold_edge_count, boundary_loops, close_sliver_holes, drop_flap_slivers, heal_all, heal_cracks, open_edge_count, remove_inverted_shells, weld_open_vertices};
-pub use collinear::{collapse_collinear_vertices, weld_fold_vertices, weld_vertices, Protect};
+pub use collinear::{collapse_collinear_vertices, collapse_fold_ridges, refan_sliver_strips, weld_fold_vertices, weld_vertices, Protect};
 mod coplanar;
 pub use coplanar::heal_coplanar_overlaps;
 mod retile;
@@ -1091,6 +1091,115 @@ mod ffi {
     #[unsafe(no_mangle)]
     pub extern "C" fn zc_flip_folds() -> usize {
         put(IN.with(|b| super::flip_folds(&b.borrow())))
+    }
+
+    // Счёт и лечилки лестницы загибов (fold_ladder в src/doc.rs): во
+    // вкладке они шли на JS — один счёт загибов на 110 тысячах треугольников
+    // 0.8 с, а за перенос копией их десятки. Бит в бит с geom.js
+
+    // foldKinds: загибы; клинья — в zc_stat
+    #[unsafe(no_mangle)]
+    pub extern "C" fn zc_fold_kinds() -> usize {
+        let (f, w) = IN.with(|b| super::fold_kinds(&b.borrow()));
+        STAT.with(|c| c.set(w));
+        f
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn zc_open_edge_count() -> usize {
+        IN.with(|b| super::open_edge_count(&b.borrow()))
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn zc_non_manifold_edge_count() -> usize {
+        IN.with(|b| super::non_manifold_edge_count(&b.borrow()))
+    }
+
+    // foldWindow: в OUT окно, следом остальное тело; zc_stat — длина окна.
+    // 0 — загибов нет (null)
+    #[unsafe(no_mangle)]
+    pub extern "C" fn zc_fold_window(rings: usize) -> usize {
+        match IN.with(|b| super::fold_window(&b.borrow(), rings)) {
+            Some((w, r)) => {
+                STAT.with(|c| c.set(w.len()));
+                let mut v = w;
+                v.extend_from_slice(&r);
+                put(Some(v))
+            }
+            None => {
+                STAT.with(|c| c.set(0));
+                put(None)
+            }
+        }
+    }
+
+    // foldGap: 1 — есть, вектор в zc_gap(0..3); 0 — null
+    thread_local! {
+        static GAP: std::cell::Cell<[f64; 3]> = const { std::cell::Cell::new([0.0; 3]) };
+    }
+    #[unsafe(no_mangle)]
+    pub extern "C" fn zc_fold_gap() -> usize {
+        match IN.with(|b| super::fold_gap(&b.borrow())) {
+            Some(g) => {
+                GAP.with(|c| c.set(g));
+                1
+            }
+            None => 0,
+        }
+    }
+    #[unsafe(no_mangle)]
+    pub extern "C" fn zc_gap(i: usize) -> f64 {
+        GAP.with(|c| c.get()[i])
+    }
+
+    // repairFoldPairs: zc_stat 1 — там, где JS бросает исключение (Err);
+    // 2 — сетка та же (JS отдаёт тот же массив)
+    #[unsafe(no_mangle)]
+    pub extern "C" fn zc_repair_fold_pairs(max_passes: usize) -> usize {
+        match IN.with(|b| super::repair_fold_pairs(&b.borrow(), max_passes).map(|v| if v[..] == b.borrow()[..] { None } else { Some(v) })) {
+            Ok(None) => {
+                STAT.with(|c| c.set(2));
+                put(None)
+            }
+            Ok(Some(v)) => {
+                STAT.with(|c| c.set(0));
+                put(Some(v))
+            }
+            Err(_) => {
+                STAT.with(|c| c.set(1));
+                put(None)
+            }
+        }
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn zc_flip_needles(h_max: f64, max_passes: usize) -> usize {
+        put(IN.with(|b| super::flip_needles(&b.borrow(), h_max, max_passes)))
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn zc_retile_folds(local: u32) -> usize {
+        put(IN.with(|b| if local != 0 { super::retile_folds_local(&b.borrow()) } else { super::retile_folds(&b.borrow()) }))
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn zc_flip_fold_needles() -> usize {
+        put(IN.with(|b| super::flip_fold_needles(&b.borrow())))
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn zc_weld_fold_vertices(eps: f64) -> usize {
+        put(IN.with(|b| super::weld_fold_vertices(&b.borrow(), eps)))
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn zc_collapse_fold_ridges() -> usize {
+        put(IN.with(|b| super::collapse_fold_ridges(&b.borrow())))
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn zc_refan_sliver_strips() -> usize {
+        put(IN.with(|b| super::refan_sliver_strips(&b.borrow())))
     }
 
     #[unsafe(no_mangle)]

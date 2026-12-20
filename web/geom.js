@@ -496,6 +496,8 @@ function collapseShortEdges(pos, maxLen = 0.05, maxPasses = 6, maxDV = 0.02){
 // участвует в одном перевороте; проходы — пока есть что переворачивать
 // only — флаги треугольников pos: на первом проходе кандидаты только из них
 function flipNeedles(pos, hMax = 0.01, maxPasses = 12, only = null){
+  // то же на Rust (core/), бит в бит; нечего переворачивать — тот же массив, как ниже
+  if(only === null && geomRustOn()) return geomCoreRun('zc_flip_needles', pos, [hMax, maxPasses]) || pos;
   let cur = pos;
   for(let pass = 0; pass < maxPasses; pass++){
     const nT = cur.length / 9, P = new Map(), T = new Array(nT);
@@ -563,6 +565,7 @@ function flipNeedles(pos, hMax = 0.01, maxPasses = 12, only = null){
 // выворачивается навстречу соседу (final --seed 16 --first 11). null —
 // нечего переворачивать. Бит в бит с flip_fold_needles
 function flipFoldNeedles(pos){
+  if(geomRustOn()) return geomCoreRun('zc_flip_fold_needles', pos); // то же на Rust (core/), бит в бит
   const only = foldTris(pos);
   if(!only.some(x => x)) return null;
   const r = flipNeedles(pos, 0.01, 1, only);
@@ -576,6 +579,7 @@ function flipFoldNeedles(pos){
 // плёнка (зеркало final --seed 5 --first 9). null — загибов нет или ничего
 // не сварилось. Бит в бит с weld_fold_vertices (core/src/collinear.rs)
 function weldFoldVertices(pos, eps){
+  if(geomRustOn()) return geomCoreRun('zc_weld_fold_vertices', pos, eps); // то же на Rust (core/), бит в бит
   const only = foldTris(pos);
   const f = Float32Array.from(pos), bits = new Uint32Array(f.buffer);
   const key = o => bits[o] + ',' + bits[o+1] + ',' + bits[o+2];
@@ -603,6 +607,278 @@ function weldFoldVertices(pos, eps){
     }
   }
   return changed ? out : null;
+}
+// Стягивание кромки загиба (одиннадцатая свеча). Кончик честного лезвия
+// (клин исходной модели ~5.5°), торчащий из-под копии на 20 мкм: вершины его
+// кромки — на сетке 0.001 мм через каждые 12 мкм, и узкие треугольники у
+// кромки от округления перекошены на градусы — пара меряется раствором
+// меньше 3° и считается загибом (копия копии final --seed 35 --first 7).
+// Ребро пары стягивается в точку: сперва сама кромка, потом короткие (до
+// 0.02 мм) рёбра пары — от короткого к длинному (игла на стыке граней
+// x = −1.476 там же). Берётся, только если общие соседи концов ребра — ровно
+// третьи вершины двух его треугольников и ни один перенесённый треугольник
+// не вырождается и не меняет сторону. Вершины в одном проходе не трогаются
+// дважды. null — нечего стягивать. Бит в бит с collapse_fold_ridges
+// (core/src/collinear.rs)
+function collapseFoldRidges(pos){
+  if(geomRustOn()) return geomCoreRun('zc_collapse_fold_ridges', pos); // то же на Rust (core/), бит в бит
+  const only = foldTris(pos);
+  const nt = pos.length / 9;
+  const ids = new Map(), p = [], tris = new Array(nt);
+  for(let t=0; t<nt; t++){
+    const k = [0, 0, 0];
+    for(let j=0;j<3;j++){
+      const o = t*9 + j*3, key = keyOf(pos[o], pos[o+1], pos[o+2]);
+      let i = ids.get(key);
+      if(i === undefined){ i = p.length; ids.set(key, i); p.push([pos[o], pos[o+1], pos[o+2]]); }
+      k[j] = i;
+    }
+    tris[t] = k;
+  }
+  const nv = p.length;
+  const sub = (a, b) => [a[0]-b[0], a[1]-b[1], a[2]-b[2]];
+  const cross = (a, b) => [a[1]*b[2] - a[2]*b[1], a[2]*b[0] - a[0]*b[2], a[0]*b[1] - a[1]*b[0]];
+  const dot = (a, b) => a[0]*b[0] + a[1]*b[1] + a[2]*b[2];
+  const len = a => Math.sqrt(a[0]*a[0] + a[1]*a[1] + a[2]*a[2]);
+  const nrm = k => cross(sub(p[k[1]], p[k[0]]), sub(p[k[2]], p[k[0]]));
+  const de = new Map(), vt = Array.from({length: nv}, () => []);
+  const ek = (a, b) => a * nv + b;
+  for(let t=0; t<nt; t++){
+    const k = tris[t];
+    for(let j=0;j<3;j++){ de.set(ek(k[j], k[(j+1)%3]), t); vt[k[j]].push(t); }
+  }
+  const nbr = v => {
+    const s = [];
+    for(const t of vt[v]) for(const x of tris[t]) if(x !== v && !s.includes(x)) s.push(x);
+    return s;
+  };
+  const busy = new Array(nv).fill(false), gone = new Array(nt).fill(false);
+  const remap = new Map();
+  for(let t=0; t<nt; t++){
+    if(!only[t] || gone[t]) continue;
+    const k = tris[t];
+    if(k[0] === k[1] || k[1] === k[2] || k[0] === k[2]) continue;
+    for(let j=0;j<3;j++){
+      const a = k[j], b = k[(j+1)%3], r1 = k[(j+2)%3];
+      const u = de.get(ek(b, a));
+      if(u === undefined || u === t || !only[u] || gone[u]) continue;
+      const r2 = tris[u].find(x => x !== a && x !== b);
+      if(r2 === undefined) continue;
+      const na = nrm(k), nb = nrm(tris[u]), la = len(na), lb = len(nb);
+      if(la < 1e-18 || lb < 1e-18 || dot(na, nb) / (la * lb) >= -0.98) continue;
+      if([a, b, r1, r2].some(x => busy[x])) continue;
+      // рёбра-кандидаты: кромка, потом короткие рёбра пары
+      // кромка — не длиннее 0.5 мм (как collapse_fold_ridges)
+      const cand = len(sub(p[a], p[b])) <= 0.5 ? [[a, b]] : [], short = [];
+      for(const kk of [k, tris[u]]) for(let i=0;i<3;i++){
+        const x = kk[i], y = kk[(i+1)%3];
+        if((x === a && y === b) || (x === b && y === a)) continue;
+        const l = len(sub(p[x], p[y]));
+        if(l <= 0.02) short.push([l, x, y]);
+      }
+      short.sort((s, q) => s[0] - q[0]);
+      for(const s of short) cand.push([s[1], s[2]]);
+      let pick = null;
+      for(const [x, y] of cand){
+        const t1 = de.get(ek(x, y)), t2 = de.get(ek(y, x));
+        if(t1 === undefined || t2 === undefined) continue;
+        if(t1 === t2 || gone[t1] || gone[t2]) continue;
+        const w1 = tris[t1].find(z => z !== x && z !== y), w2 = tris[t2].find(z => z !== x && z !== y);
+        if(w1 === undefined || w2 === undefined) continue;
+        if(w1 === w2 || [x, y, w1, w2].some(z => busy[z])) continue;
+        const sx = nbr(x), sy = nbr(y);
+        const common = sx.filter(z => sy.includes(z));
+        if(common.length !== 2 || !common.includes(w1) || !common.includes(w2)) continue;
+        for(const [from, to] of [[x, y], [y, x]]){
+          let ok = true;
+          for(const s of vt[from]){
+            if(s === t1 || s === t2) continue;
+            const o = tris[s];
+            if(o.includes(to)){ ok = false; break; }
+            const m = o.map(z => z === from ? to : z);
+            const n0 = nrm(o), n1 = nrm(m);
+            if(len(n1) < 1e-12 || dot(n0, n1) <= 0){ ok = false; break; }
+          }
+          if(ok){ pick = [from, to, t1, t2]; break; }
+        }
+        if(pick) break;
+      }
+      if(!pick) continue;
+      const [from, to, t1, t2] = pick;
+      gone[t1] = true; gone[t2] = true;
+      for(const s of vt[from]) for(const x of tris[s]) busy[x] = true;
+      for(const s of vt[to]) for(const x of tris[s]) busy[x] = true;
+      remap.set(from, to);
+      break;
+    }
+  }
+  if(!remap.size) return null;
+  const out = [];
+  for(let t=0; t<nt; t++){
+    if(gone[t]) continue;
+    for(const x of tris[t]){ const y = remap.has(x) ? remap.get(x) : x; out.push(p[y][0], p[y][1], p[y][2]); }
+  }
+  return new Float32Array(out);
+}
+// Разрезка полосы игл (двенадцатая свеча). Острое ребро стенки: с одной
+// стороны вдоль него цепочка вершин, с другой — одно длинное ребро
+// треугольника T, а щель между ними забита иглами нулевой площади. Одна
+// вершина цепочки отошла от прямой на 2 мкм — две иглы вывернулись
+// (зеркало с Join на FINAL, final --seed 37 --first 19). Полоса игл
+// (связная по рёбрам, высота меньше 0.005 мм, длина до 2 мм) вынимается
+// вместе с T, а многоугольник «цепочка + третья вершина T» режется по ушам
+// в плоскости T. null — нечего резать. Бит в бит с refan_sliver_strips
+// (core/src/collinear.rs)
+function refanSliverStrips(pos){
+  if(geomRustOn()) return geomCoreRun('zc_refan_sliver_strips', pos); // то же на Rust (core/), бит в бит
+  const only = foldTris(pos);
+  const nt = pos.length / 9;
+  const ids = new Map(), p = [], tris = new Array(nt);
+  for(let t=0; t<nt; t++){
+    const k = [0, 0, 0];
+    for(let j=0;j<3;j++){
+      const o = t*9 + j*3, key = keyOf(pos[o], pos[o+1], pos[o+2]);
+      let i = ids.get(key);
+      if(i === undefined){ i = p.length; ids.set(key, i); p.push([pos[o], pos[o+1], pos[o+2]]); }
+      k[j] = i;
+    }
+    tris[t] = k;
+  }
+  const nv = p.length;
+  const sub = (a, b) => [a[0]-b[0], a[1]-b[1], a[2]-b[2]];
+  const cross = (a, b) => [a[1]*b[2] - a[2]*b[1], a[2]*b[0] - a[0]*b[2], a[0]*b[1] - a[1]*b[0]];
+  const dot = (a, b) => a[0]*b[0] + a[1]*b[1] + a[2]*b[2];
+  const len = a => Math.sqrt(a[0]*a[0] + a[1]*a[1] + a[2]*a[2]);
+  const dist = (a, b) => len(sub(a, b));
+  const nrm = k => cross(sub(p[k[1]], p[k[0]]), sub(p[k[2]], p[k[0]]));
+  const de = new Map(), vt = Array.from({length: nv}, () => []);
+  const ek = (a, b) => a * nv + b;
+  for(let t=0; t<nt; t++){
+    const k = tris[t];
+    for(let j=0;j<3;j++){ de.set(ek(k[j], k[(j+1)%3]), t); vt[k[j]].push(t); }
+  }
+  // игла: высота к длинной стороне меньше 0.005 мм, длинная сторона до 2 мм
+  const thin = t => {
+    const k = tris[t];
+    if(k[0] === k[1] || k[1] === k[2] || k[0] === k[2]) return false;
+    const l = Math.max(Math.max(dist(p[k[0]], p[k[1]]), dist(p[k[1]], p[k[2]])), dist(p[k[2]], p[k[0]]));
+    return l > 0 && l <= 2 && len(nrm(k)) / l < 0.005;
+  };
+  const busy = new Array(nv).fill(false), gone = new Array(nt).fill(false);
+  const add = [];
+  for(let t0=0; t0<nt; t0++){
+    if(!only[t0] || gone[t0] || !thin(t0) || tris[t0].some(x => busy[x])) continue;
+    // полоса игл от t0 по общим рёбрам
+    const reg = [t0];
+    let big = false;
+    for(let i=0; i<reg.length && !big; i++){
+      const k = tris[reg[i]];
+      for(let j=0;j<3;j++){
+        const s = de.get(ek(k[(j+1)%3], k[j]));
+        if(s === undefined || gone[s] || reg.includes(s) || !thin(s)) continue;
+        reg.push(s);
+        if(reg.length > 64){ big = true; break; }
+      }
+    }
+    if(big || reg.length < 2) continue;
+    // край полосы — рёбра, чей обратный не в полосе
+    const bd = [];
+    let bad = false;
+    for(const r of reg){
+      const k = tris[r];
+      for(let j=0;j<3;j++){
+        const x = k[j], y = k[(j+1)%3], s = de.get(ek(y, x));
+        if(s === undefined) bad = true;
+        else if(!reg.includes(s)) bd.push([x, y]);
+      }
+    }
+    if(bad || bd.length < 3) continue;
+    // простая петля
+    const lp = [bd[0][0]];
+    let cur = bd[0][1];
+    while(cur !== lp[0]){
+      if(lp.includes(cur) || lp.length > bd.length){ bad = true; break; }
+      lp.push(cur);
+      const nx = bd.filter(e => e[0] === cur).map(e => e[1]);
+      if(nx.length !== 1){ bad = true; break; }
+      cur = nx[0];
+    }
+    if(bad || lp.length !== bd.length) continue;
+    const m = lp.length;
+    // концы — самая далёкая пара; все вершины петли — у прямой между ними
+    let ia = 0, ib = 0, dm = -1;
+    for(let a=0; a<m; a++) for(let b=a+1; b<m; b++){
+      const d = dist(p[lp[a]], p[lp[b]]);
+      if(d > dm){ ia = a; ib = b; dm = d; }
+    }
+    const pa = p[lp[ia]], ab = sub(p[lp[ib]], pa);
+    if(lp.some(x => len(cross(ab, sub(p[x], pa))) / dm > 0.005)) continue;
+    // одна сторона — одно ребро (u → v по полосе), другая — цепочка v → … → u
+    let u, v, chain;
+    if((ia + 1) % m === ib){ u = lp[ia]; v = lp[ib]; chain = []; for(let q=0; q<m; q++) chain.push(lp[(ib + q) % m]); }
+    else if((ib + 1) % m === ia){ u = lp[ib]; v = lp[ia]; chain = []; for(let q=0; q<m; q++) chain.push(lp[(ia + q) % m]); }
+    else continue;
+    const tt = de.get(ek(v, u));
+    if(tt === undefined || gone[tt] || reg.includes(tt)) continue;
+    const w = tris[tt].find(z => z !== u && z !== v);
+    if(w === undefined || chain.includes(w) || busy[w]) continue;
+    // вершины внутри полосы — только в полосе
+    let ok = true;
+    for(const r of reg) for(const x of tris[r]) if(!lp.includes(x) && vt[x].some(s => !reg.includes(s))) ok = false;
+    if(!ok || lp.some(x => busy[x])) continue;
+    // многоугольник v → цепочка → u → w в плоскости T режется по ушам
+    const n0 = nrm(tris[tt]);
+    const e1r = sub(p[u], p[v]), e1 = [e1r[0] / dm, e1r[1] / dm, e1r[2] / dm];
+    const e2r = cross(n0, e1), l2 = len(e2r);
+    if(l2 < 1e-18) continue;
+    const e2 = [e2r[0] / l2, e2r[1] / l2, e2r[2] / l2];
+    const poly = chain.slice(); poly.push(w);
+    const o = p[v];
+    const uv = poly.map(x => { const d = sub(p[x], o); return [dot(d, e1), dot(d, e2)]; });
+    const idx = poly.map((_, q) => q), fan = [];
+    const ar = (a, b, c) => (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+    while(idx.length > 3 && ok){
+      const n = idx.length;
+      let cut = -1;
+      for(let q=0; q<n; q++){
+        const a = idx[(q + n - 1) % n], b = idx[q], c = idx[(q + 1) % n];
+        if(ar(uv[a], uv[b], uv[c]) <= 0) continue;
+        const inside = idx.some(z => z !== a && z !== b && z !== c && ar(uv[a], uv[b], uv[z]) >= 0 && ar(uv[b], uv[c], uv[z]) >= 0 && ar(uv[c], uv[a], uv[z]) >= 0);
+        if(!inside){ cut = q; break; }
+      }
+      if(cut < 0) ok = false;
+      else { fan.push([poly[idx[(cut + n - 1) % n]], poly[idx[cut]], poly[idx[(cut + 1) % n]]]); idx.splice(cut, 1); }
+    }
+    if(ok) fan.push([poly[idx[0]], poly[idx[1]], poly[idx[2]]]);
+    // новые рёбра (не по краю многоугольника) — не заняты снаружи; новые
+    // треугольники не вырождены и смотрят как T
+    const np = poly.length;
+    const rim = (x, y) => { for(let q=0; q<np; q++){ const a = poly[q], b = poly[(q + 1) % np]; if((a === x && b === y) || (a === y && b === x)) return true; } return false; };
+    const taken = (x, y) => { const s = de.get(ek(x, y)); return s !== undefined && s !== tt && !reg.includes(s); };
+    for(const f of fan){
+      if(!ok) break;
+      const n = nrm(f);
+      if(len(n) < 1e-12 || dot(n, n0) <= 0) ok = false;
+      for(let j=0;j<3;j++){
+        const x = f[j], y = f[(j+1)%3];
+        if(!rim(x, y) && (taken(x, y) || taken(y, x))) ok = false;
+      }
+    }
+    if(!ok) continue;
+    for(const r of reg) gone[r] = true;
+    gone[tt] = true;
+    for(const x of lp) busy[x] = true;
+    busy[w] = true;
+    for(const f of fan) add.push(f);
+  }
+  if(!add.length) return null;
+  const out = [];
+  for(let t=0; t<nt; t++){
+    if(gone[t]) continue;
+    for(const x of tris[t]) out.push(p[x][0], p[x][1], p[x][2]);
+  }
+  for(const k of add) for(const x of k) out.push(p[x][0], p[x][1], p[x][2]);
+  return new Float32Array(out);
 }
 // Ребро в 1 мкм, которое не схлопнуть: у его концов есть «третий общий сосед»,
 // и схлопывание отклоняется как опасное (порвало бы сетку). Но такое ребро
@@ -902,7 +1178,11 @@ function fixFoldPairs(){
   const f0 = foldKinds(mesh.geometry.attributes.position.array)[0];
   if(!f0) return;
   const keep = mesh.geometry.attributes.position.array.slice();
-  setMeshFromArray(repairFoldPairs(keep, 4));
+  // вырожденный треугольник без третьей вершины: ядро отдаёт Err и ремонт
+  // пропускает (let Ok(..) else return) — здесь так же, а не исключение
+  let r;
+  try{ r = repairFoldPairs(keep, 4); }catch(e){ return; }
+  setMeshFromArray(r);
   cleanupMesh();
   const pos = mesh.geometry.attributes.position.array;
   if(openEdgeCount() > 0 || nonManifoldEdgeCount() > 0 || foldKinds(pos)[0] >= f0) setMeshFromArray(keep);
@@ -917,7 +1197,10 @@ function tidyAfterBool(){
   }
   const keep = pos0.slice();
   const o0 = openEdgeCount(), n0 = nonManifoldEdgeCount(), f0 = foldedEdgeCount(keep), v0 = meshVolumeOf(keep);
-  for(let k=0; k<4 && tidySlivers() > 0; k++);
+  // объём ушёл за допуск после прохода — отказ сразу (как tidy_after_bool)
+  const tolV = Math.max(0.05, Math.abs(v0) * 1e-6);
+  for(let k=0; k<4 && tidySlivers() > 0; k++)
+    if(Math.abs(meshVolumeOf(mesh.geometry.attributes.position.array) - v0) > tolV){ setMeshFromArray(keep); return; }
   const m = mesh.geometry.attributes.position.array;
   if(openEdgeCount() > o0 || nonManifoldEdgeCount() > n0 || foldedEdgeCount(m) > f0 ||
      Math.abs(meshVolumeOf(m) - v0) > Math.max(0.05, Math.abs(v0) * 1e-6)) setMeshFromArray(keep);
@@ -2137,6 +2420,7 @@ function weldOpenVertices(eps){
 }
 // рёбра с одним треугольником — по тем же ключам, по которым рисуются рёбра
 function openEdgeCount(){
+  if(geomRustOn()) return geomCoreCall('zc_open_edge_count', mesh.geometry.attributes.position.array); // то же на Rust (core/), бит в бит
   const pos = mesh.geometry.attributes.position.array, cnt = new Map();
   for(let o=0;o<pos.length;o+=9){
     // вырожденный треугольник (площадь 0) — не грань, как в extractEdges
@@ -2232,6 +2516,7 @@ function meshVolumeOf(arr){
 // у диагоналей пиксельного шрифта): тело замкнуто, но не «многообразно» —
 // для печати такое место неоднозначно
 function nonManifoldEdgeCount(){
+  if(geomRustOn()) return geomCoreCall('zc_non_manifold_edge_count', mesh.geometry.attributes.position.array); // то же на Rust (core/), бит в бит
   const pos = mesh.geometry.attributes.position.array, cnt = new Map();
   for(let o=0;o<pos.length;o+=9) for(let e=0;e<3;e++){
     const o1=o+e*3, o2=o+((e+1)%3)*3;
@@ -2252,6 +2537,12 @@ function nonManifoldEdgeCount(){
 // ребро x–y тоже режем в r — стык честный, сетка остаётся замкнутой.
 // Только щепки (площадь u < 0.05 мм²); за проход — непересекающиеся пары
 function repairFoldPairs(pos, maxPasses = 4){
+  if(geomRustOn()){ // то же на Rust (core/), бит в бит: Err ядра — там, где JS бросает исключение
+    const n = geomCoreCall('zc_repair_fold_pairs', pos, maxPasses), X = geomCore.exports, st = X.zc_stat();
+    if(st === 1) throw new Error('repairFoldPairs: a degenerate triangle has no third vertex');
+    if(st === 2) return pos;
+    return new Float32Array(X.memory.buffer, X.zc_out(), n).slice();
+  }
   let cur = pos;
   for(let pass = 0; pass < maxPasses; pass++){
     const nT = cur.length / 9, P = new Map(), T = [];
@@ -2520,6 +2811,7 @@ function flipFolds(pos){
 // замостить только с вырожденными дольками, замащивается местно — загнутые
 // дольки и одно, два, три кольца соседей (как retile_folds_local)
 function retileFolds(pos, local){
+  if(geomRustOn()) return geomCoreRun('zc_retile_folds', pos, local ? 1 : 0); // то же на Rust (core/), бит в бит
   const nT = pos.length / 9;
   if(!nT) return null;
   const rk = x => Number.isNaN(x) ? 'NaN' : Math.round(x);
@@ -2821,38 +3113,95 @@ function retileFolds(pos, local){
 // (final --seed 16 --first 11)
 // Девятая — weldFoldVertices(0.003): «щель» объединения, двойная плёнка
 // между вершинами, разошедшимися на 0.5–2 мкм (final --seed 5 --first 9)
+// Десятая — weldFoldVertices(0.006): игла у вершины на сгибе, отошедшей от
+// соседней на 4.5–5 мкм (перенос копией, final --seed 32 --first 14)
+// Одиннадцатая — collapseFoldRidges: кромка лезвия, торчащего из-под копии
+// на 20 мкм, перекошена округлением до сетки 0.001 мм — ребро пары
+// стягивается (копия копии final --seed 35 --first 7)
+// Двенадцатая — refanSliverStrips: полоса игл вдоль острого ребра
+// режется по ушам (зеркало с Join на FINAL, final --seed 37 --first 19)
 //
 // Зовут импорт, выдавливание, правки граней и рёбер
 // (список FOLD_GUARD в zcExec) и переносы тела
 // (бит в бит с fix_folds в doc.rs)
+// Сначала лестница на окне вокруг загибов (foldWindow); не сняла всех —
+// прежняя по всему телу продолжает с того, что оставило окно (как fix_folds)
 function fixFolds(){
-  // до шести проходов, каждый обязан убавить загибы (как fix_folds).
+  profT('ladder window', () => foldLadder(true));
+  if(foldKinds(mesh.geometry.attributes.position.array)[0]) profT('ladder body', () => foldLadder(false));
+}
+// Журнал времени во вкладке — замер без MCP и его 120 с: zcProfLog = []
+// включает (в консоли или javascript_tool), null — выключен; записи
+// [имя, мс]. Только диагностика, на геометрию не влияет
+let zcProfLog = null, zcProfT0 = 0;
+// отметка: время с прошлой отметки (name null — только старт)
+function profMark(name){
+  if(!zcProfLog) return;
+  const t = performance.now();
+  if(name) zcProfLog.push(['@' + name, Math.round(t - zcProfT0)]);
+  zcProfT0 = t;
+}
+function profT(name, f){
+  if(!zcProfLog) return f();
+  const t = performance.now(), r = f();
+  zcProfLog.push([name, Math.round(performance.now() - t)]);
+  return r;
+}
+// Проходы лестницы: local — свечи на окне (все на каждом проходе), иначе —
+// по всему телу, после шестого прохода только одиннадцатая (как fold_ladder)
+function foldLadder(local){
+  // каждый проход обязан убавить загибы (как fix_folds).
   // Счёт принятой свечи — счёт сетки следующего прохода (не пересчитываем)
   let got = null;
-  for(let pass=0; pass<6; pass++){
+  for(let pass=0; pass<12; pass++){
     const keep = mesh.geometry.attributes.position.array.slice();
     const f0 = got ? got[0] : foldKinds(keep)[0];
     if(!f0) return;
     const o0 = got ? got[1] : openEdgeCount(), n0 = got ? got[2] : nonManifoldEdgeCount(), v0 = got ? got[3] : meshVolumeOf(keep);
     const tol = 0.05 > Math.abs(v0) * 1e-5 ? 0.05 : Math.abs(v0) * 1e-5;
-    const same = m => m.length === keep.length && m.every((x, i) => x === keep[i]);
+    // свечи берут src — окно или всё тело (как cands в fix_folds)
     const cands = [
-      () => { const m = flipFolds(keep); if(!m) return false; setMeshFromArray(m); return true; },
-      () => { const m = repairFoldPairs(keep, 4); if(!m) return false; setMeshFromArray(m); cleanupMesh(); return true; },
-      () => { healCoplanarOverlaps();
-              if(same(mesh.geometry.attributes.position.array)) return false;
+      src => { const m = flipFolds(src); if(!m) return false; setMeshFromArray(m); return true; },
+      // исключение — свеча не взялась (в fold_ladder: .ok()); иначе вся
+      // лестница обрывалась, и вкладка отказывала там, где сервер делал
+      // (копия копии final --seed 35 --first 7, вершина без пары)
+      src => { let m; try{ m = repairFoldPairs(src, 4); }catch(e){ return false; } if(!m) return false; setMeshFromArray(m); cleanupMesh(); return true; },
+      src => { healCoplanarOverlaps();
+              const m = mesh.geometry.attributes.position.array;
+              if(m.length === src.length && m.every((x, i) => x === src[i])) return false;
               cleanupMesh(); return true; },
-      () => { const m = flipNeedles(keep, 0.05, 12); if(!m) return false; setMeshFromArray(m); cleanupMesh(); return true; },
-      () => { if(!weldVertices(0.003)) return false; cleanupMesh(); return true; },
-      () => { const m = retileFolds(keep); if(!m) return false; setMeshFromArray(m); healTJLoop(42); cleanupMesh(); return true; },
-      () => { const m = retileFolds(keep, true); if(!m) return false; setMeshFromArray(m); healTJLoop(42); cleanupMesh(); return true; },
-      () => { const m = flipFoldNeedles(keep); if(!m) return false; setMeshFromArray(m); cleanupMesh(); return true; },
-      () => { const m = weldFoldVertices(keep, 0.003); if(!m) return false; setMeshFromArray(m); cleanupMesh(); return true; },
+      src => { const m = flipNeedles(src, 0.05, 12); if(!m) return false; setMeshFromArray(m); cleanupMesh(); return true; },
+      src => { if(!weldVertices(0.003)) return false; cleanupMesh(); return true; },
+      src => { const m = retileFolds(src); if(!m) return false; setMeshFromArray(m); healTJLoop(42); cleanupMesh(); return true; },
+      src => { const m = retileFolds(src, true); if(!m) return false; setMeshFromArray(m); healTJLoop(42); cleanupMesh(); return true; },
+      src => { const m = flipFoldNeedles(src); if(!m) return false; setMeshFromArray(m); cleanupMesh(); return true; },
+      src => { const m = weldFoldVertices(src, 0.003); if(!m) return false; setMeshFromArray(m); cleanupMesh(); return true; },
+      src => { const m = weldFoldVertices(src, 0.006); if(!m) return false; setMeshFromArray(m); cleanupMesh(); return true; },
+      src => { const m = collapseFoldRidges(src); if(!m) return false; setMeshFromArray(m); cleanupMesh(); return true; },
+      src => { const m = refanSliverStrips(src); if(!m) return false; setMeshFromArray(m); cleanupMesh(); return true; },
     ];
+    const win = local ? foldWindow(keep, FOLD_RINGS) : null;
+    const src = win && win[1].length ? win[0] : keep, rest = win && win[1].length ? win[1] : null;
     let ok = false;
-    for(const c of cands){
-      setMeshFromArray(keep);
-      if(!c()) continue;
+    for(let ci=0; ci<cands.length; ci++){
+      if(!local && pass >= 6 && ci !== 10) continue;
+      // копия: weldVertices правит сетку на месте (pos.set), и отклонённая
+      // сварка портила src — а с ним следующие свечи и откат к keep (в
+      // проходе по телу src === keep). Копия перенеса копией final --seed 35
+      // --first 7 выходила из лестницы с 1586 рёбрами на трёх гранях, на
+      // сервере — целой (ядро сетку не трогает)
+      setMeshFromArray(src.slice());
+      if(!profT((local ? 'w' : 'b') + pass + ' c' + ci, () => cands[ci](src))) continue;
+      const tc = zcProfLog ? performance.now() : 0;
+      try{
+      if(rest){
+        const r = mesh.geometry.attributes.position.array;
+        // вне окна загибов нет: окно не убавило их — не склеиваем (как fold_ladder)
+        if(foldKinds(r)[0] >= f0) continue;
+        const x = new Float32Array(rest.length + r.length);
+        x.set(rest, 0); x.set(r, rest.length);
+        setMeshFromArray(x);
+      }
       const m = mesh.geometry.attributes.position.array;
       const f = foldKinds(m)[0];
       if(f >= f0) continue;
@@ -2860,10 +3209,13 @@ function fixFolds(){
       const n = nonManifoldEdgeCount(); if(n > n0) continue;
       const v = meshVolumeOf(m);
       if(Math.abs(v - v0) <= tol){ ok = true; got = [f, o, n, v]; break; }
+      } finally { if(zcProfLog) zcProfLog.push([(local ? 'w' : 'b') + pass + ' check', Math.round(performance.now() - tc)]); }
     }
     if(!ok){ setMeshFromArray(keep); return; }
   }
 }
+// колец соседей вокруг загибов в окне лестницы (FOLD_RINGS в doc.rs)
+const FOLD_RINGS = 3;
 // foldGap: вектор щели первого загиба — две копии тела легли гранями ближе
 // 0.01 мм, и ступенька с мостиком между уровнями смотрят навстречу. Нормаль
 // большего треугольника пары, умноженная на расстояние до самой дальней от
@@ -2871,6 +3223,11 @@ function fixFolds(){
 // чтобы грани совпали. Первый — по порядку треугольников и рёбер.
 // null — загибов нет. Бит в бит с fold_gap (core/src/afterbool.rs)
 function foldGap(pos){
+  if(geomRustOn()){ // то же на Rust (core/), бит в бит
+    if(!geomCoreCall('zc_fold_gap', pos)) return null;
+    const X = geomCore.exports;
+    return [X.zc_gap(0), X.zc_gap(1), X.zc_gap(2)];
+  }
   const nT = pos.length / 9, K = [], N = [], AR = [], edges = new Map();
   for(let t=0;t<nT;t++){
     const o = t*9, f = i => pos[o+i];
@@ -2913,6 +3270,10 @@ function foldGap(pos){
   return null;
 }
 function foldKinds(pos, mark = null){
+  if(mark === null && geomRustOn()){ // то же на Rust (core/), бит в бит
+    const n = geomCoreCall('zc_fold_kinds', pos);
+    return [n, geomCore.exports.zc_stat()];
+  }
   const edges = new Map(), N = [];
   const a = new THREE.Vector3(), b = new THREE.Vector3(), c = new THREE.Vector3();
   for(let t=0;t<pos.length/9;t++){
@@ -2952,6 +3313,48 @@ function foldKinds(pos, mark = null){
     } else wedges++;
   }
   return [folds, wedges];
+}
+// Окно лестницы лечилок: треугольники загибов и rings колец соседей по
+// вершинам (ключ — сетка 0.001 мм), и остальное тело; оба куска — в порядке
+// треугольников. Лечилки обходят всё тело на каждый запуск: на копии копии
+// FINAL — 11–14 с на попытку (final --seed 35 --first 7). null — загибов
+// нет. Бит в бит с fold_window (core/src/afterbool.rs)
+function foldWindow(pos, rings){
+  if(geomRustOn()){ // то же на Rust (core/), бит в бит
+    const n = geomCoreCall('zc_fold_window', pos, rings);
+    if(!n) return null;
+    const X = geomCore.exports, w = X.zc_stat(), all = new Float32Array(X.memory.buffer, X.zc_out(), n);
+    return [all.slice(0, w), all.slice(w)];
+  }
+  const only = foldTris(pos);
+  if(!only.some(x => x)) return null;
+  const nt = pos.length / 9, ids = new Map(), corner = new Array(nt * 3);
+  for(let c=0; c<nt*3; c++){
+    const o = c*3, k = keyOf(pos[o], pos[o+1], pos[o+2]);
+    let i = ids.get(k);
+    if(i === undefined){ i = ids.size; ids.set(k, i); }
+    corner[c] = i;
+  }
+  const nv = ids.size, vt = Array.from({length: nv}, () => []);
+  for(let t=0; t<nt; t++) for(let j=0;j<3;j++) vt[corner[t*3+j]].push(t);
+  const inset = new Uint8Array(nv);
+  let front = [];
+  for(let t=0; t<nt; t++) if(only[t]) for(let j=0;j<3;j++){ const v = corner[t*3+j]; if(!inset[v]){ inset[v] = 1; front.push(v); } }
+  for(let r=0; r<rings; r++){
+    const next = [];
+    for(const v of front) for(const t of vt[v]) for(let j=0;j<3;j++){ const c = corner[t*3+j]; if(!inset[c]){ inset[c] = 1; next.push(c); } }
+    front = next;
+  }
+  let ns = 0;
+  const w = new Uint8Array(nt);
+  for(let t=0; t<nt; t++) if(inset[corner[t*3]] || inset[corner[t*3+1]] || inset[corner[t*3+2]]){ w[t] = 1; ns++; }
+  const sub = new Float32Array(ns * 9), rest = new Float32Array((nt - ns) * 9);
+  let a = 0, b = 0;
+  for(let t=0; t<nt; t++){
+    if(w[t]){ sub.set(pos.subarray(t*9, t*9+9), a); a += 9; }
+    else { rest.set(pos.subarray(t*9, t*9+9), b); b += 9; }
+  }
+  return [sub, rest];
 }
 // треугольники, входящие хоть в одну пару загиба (как fold_tris)
 function foldTris(pos){
@@ -3132,6 +3535,13 @@ function geomRustOn(){
 }
 // вызов функции ядра над сеткой: вход — в буфер ядра, ответ — копией
 // (память ядра может вырасти при следующем вызове); null — сетка та же
+// то же, что geomCoreRun, но ответ — число (счёт, длина в zc_out)
+function geomCoreCall(fn, pos, arg){
+  const X = geomCore.exports;
+  const p = X.zc_in(pos.length);
+  new Float32Array(X.memory.buffer, p, pos.length).set(pos);
+  return arg === undefined ? X[fn]() : X[fn](arg);
+}
 function geomCoreRun(fn, pos, arg){
   const X = geomCore.exports;
   const p = X.zc_in(pos.length);

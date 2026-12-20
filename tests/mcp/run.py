@@ -1787,9 +1787,11 @@ def folds_from_an_edit_are_healed_not_refused():
     d = call('shell_body', {'thickness': 2.3})
     closed(d, 'hollowed gear')
     assert d['folded_edges'] == 0, d
-    # 79220.585 до лечилки: переворот щепки меняет объём на 0.078 мм³
-    near(d['volume_mm3'], 79220.507, 0.01, 'hollowed gear volume')
-    near(d['volume_change_mm3'], -71785.28, 0.01, 'hollowed gear change')
+    # 79220.585 до лечилки; переворот щепки по всему телу менял объём на
+    # 0.078 мм³ (79220.507), лестница на окне вокруг загибов (19.12.2026) —
+    # на 0.255 мм³, тоже в допуске; сервер и вкладка — те же числа
+    near(d['volume_mm3'], 79220.33, 0.01, 'hollowed gear volume')
+    near(d['volume_change_mm3'], -71785.457, 0.01, 'hollowed gear change')
 
     call('import_3mf', {'path': 'tests/fixtures/bench_plate.3mf'})
     d = call('move_edge', {'point': [6.071, 110.571, 0.8], 'distance': 1.88, 'end': 'straight'})
@@ -1854,7 +1856,9 @@ def a_fold_from_a_fanned_face_is_retiled():
     `healTJLoop` — earcut пропускает вершины на прямой, и без него на их
     месте остаются Т-стыки и дыры.
     * полка (зерно 300012): 5 загибов → 0, треугольников 6722 → 5692
-      (новая разбивка грани короче прежнего веера);
+      (новая разбивка грани короче прежнего веера); с лестницей на окне
+      вокруг загибов (19.12.2026) берёт более ранняя свеча — 6676, объём
+      тот же;
     * плитка (зерно 300012): 2 → 0, треугольников столько же, 3126.
     Числа обязаны совпадать с документом сервера бит в бит — грань
     замащивается earcut'ом, и любое расхождение в обходе петель видно сразу
@@ -1864,7 +1868,7 @@ def a_fold_from_a_fanned_face_is_retiled():
     d = call('move_edge', {'point': [31.636, 229.0, 28.1], 'distance': 1.04, 'end': 'face'})
     closed(d, 'edge moved on the shelf')
     assert d['folded_edges'] == 0, d
-    assert d['triangles'] == 5692, d
+    assert d['triangles'] == 6676, d
     near(d['volume_mm3'], 136566.693, 0.01, 'shelf volume')
     near(d['volume_change_mm3'], 479.48, 0.01, 'shelf edge move change')
 
@@ -1976,7 +1980,9 @@ def the_shelf_survives_a_mirror_and_a_text():
     # в признаке загиба и плоскость зеркала по оси до 0.0005 мм —
     # z = 26.3668 -> 26.367, отражение ложится на сетку без округления
     assert d['triangles'] == 192086, d
-    near(d['volume_mm3'], 294911.036, 0.01, 'four copies joined')
+    # 294911.061 с лестницы на окне вокруг загибов (19.12.2026); сервер и
+    # вкладка — те же числа
+    near(d['volume_mm3'], 294911.061, 0.01, 'four copies joined')
     d = call('undo', {})
     assert (d['triangles'], d['undo_steps']) == (tris, 1), d
     near(d['volume_mm3'], vol, 0.001, 'undo after the mirror')

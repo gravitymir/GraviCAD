@@ -50,7 +50,7 @@ function loadCore(names){
     // без ZC_CORE=rust перенесённые функции идут по JS; с ним — ядро на Rust,
     // вокруг него то же, что в фоновом потоке (geomCoreRun, линии и точки)
     ...(RUST ? ['function geomRustOn(){ return true; }', 'const geomCore = __core;', 'let guides = [], anchors = [];',
-      ...['geomCoreRun', 'geomCoreGuides'].filter(n => !names.includes(n)).map(n => extract(src, n))]
+      ...['geomCoreRun', 'geomCoreCall', 'geomCoreGuides'].filter(n => !names.includes(n)).map(n => extract(src, n))]
       : names.includes('geomRustOn') ? [] : ['function geomRustOn(){ return false; }']),
     ...names.map(n => extract(src, n)),
     'this.keyOf = keyOf;',

@@ -70,6 +70,10 @@ struct Doc {
     pushes: usize,
     /// lastBoolPath: чем считала булева последней команды ('' — не считала)
     last_bool: &'static str,
+    /// lastFoldGap: вектор щели (`fold_gap`) последнего переноса тела до
+    /// лестницы лечилок — она могла снять все загибы, а дыры остались
+    /// (копия копии final --seed 35 --first 7)
+    fold_gap0: Option<[f64; 3]>,
     /// zcPatternMats: копии тела-инструмента по кругу (аргумент pattern)
     pattern: Option<Vec<crate::xform::M4>>,
     /// measureSeq: номер последнего замера
@@ -96,7 +100,7 @@ fn b64_f32(s: &str) -> Vec<f32> {
 impl Doc {
     fn empty(seq: u64) -> Doc {
         Doc { seq, base: Vec::new(), name: "untitled".into(), mesh: Vec::new(), guides: arr(), hard: arr(), anchors: arr(),
-              sketches: arr(), paints: arr(), hist: Vec::new(), undo: Vec::new(), pushes: 0, last_bool: "", pattern: None, measure_seq: 0.0 }
+              sketches: arr(), paints: arr(), hist: Vec::new(), undo: Vec::new(), pushes: 0, last_bool: "", fold_gap0: None, pattern: None, measure_seq: 0.0 }
     }
     fn from_session(seq: u64, data: &[u8]) -> Doc {
         let mut d = Doc::empty(seq);
@@ -1086,8 +1090,12 @@ fn restore_snap(d: &mut Doc, s: Snap) {
 /// только у правок граней и рёбер (`FOLD_GUARD`) — у `transform_body`
 /// загибы другого происхождения, это открытый баг №2, и запрет его бы
 /// спрятал, а не вылечил
-const HEALTH_GUARD: [&str; 7] = ["extrude_face", "cut_through", "cut_plane", "add_text", "shell_body", "move_edge", "mirror_body"];
-const FOLD_GUARD: [&str; 6] = ["extrude_face", "cut_through", "cut_plane", "add_text", "shell_body", "move_edge"];
+/// `bevel_edges` — с 19.12.2026: прижатие торца вогнутой добавки
+/// (`flush_caps`) переводит вершину через диагональ соседней грани, и
+/// треугольник выворачивается (полка --seed 30 --first 19, --seed 37
+/// --first 2: по 2 загиба); лестница снимает их первыми двумя свечами
+const HEALTH_GUARD: [&str; 8] = ["extrude_face", "cut_through", "cut_plane", "add_text", "shell_body", "move_edge", "mirror_body", "bevel_edges"];
+const FOLD_GUARD: [&str; 7] = ["extrude_face", "cut_through", "cut_plane", "add_text", "shell_body", "move_edge", "bevel_edges"];
 
 /// Числа в ответе — заново после лечилки загибов (`retell` в `exec`):
 /// все ключи `summary` (треугольники, объём, рёбра, загибы) и
@@ -1652,7 +1660,20 @@ fn apply_body_transform(d: &mut Doc, tris: Option<Vec<usize>>, mats: &[crate::xf
         m
     };
     let score = |m: &[f32]| (zc_core::open_edge_count(m) + zc_core::non_manifold_edge_count(m), zc_core::fold_kinds(m).0);
-    let healed = if zc_core::open_edge_count(&m2) > 0 { zc_core::heal_all(&m2).map(&finish) } else { None };
+    // Хвост с лечилкой дочищается, только если она не прибавила открытых и
+    // немногообразных рёбер: на 35/07 её heal_coplanar_overlaps делал из 3
+    // открытых 1279, и tidy_after_bool с fix_fold_pairs секунды тратились
+    // на заведомо проигрышный хвост. По всем хвостам MCP-тестов, стресса
+    // 1…3 и прежних повторов (8 случаев) такой хвост ни разу не выиграл;
+    // выигрывал он, только когда лечилка рёбер не прибавляла (3 → 3, и
+    // чистка после неё закрывала все)
+    let tears = |m: &[f32]| zc_core::open_edge_count(m) + zc_core::non_manifold_edge_count(m);
+    let healed = if zc_core::open_edge_count(&m2) > 0 {
+        let t0 = tears(&m2);
+        zc_core::heal_all(&m2).filter(|h| tears(h) <= t0).map(&finish)
+    } else {
+        None
+    };
     // третий хвост — сшивка Т-стыков: поворот на 180° округлил до сетки две
     // вершины булевой в 0.7 мкм друг от друга в одну точку, полоска между
     // ними схлопнулась, и осталось длинное ребро против трёх коротких на той
@@ -1685,7 +1706,9 @@ fn apply_body_transform(d: &mut Doc, tris: Option<Vec<usize>>, mats: &[crate::xf
     // (загибы «до» считаем, только если после они вообще есть: на теле в
     // 110 тысяч треугольников каждый подсчёт — секунды)
     let folds1 = zc_core::fold_kinds(&d.mesh).0;
+    d.fold_gap0 = None;
     if folds1 > 0 && folds1 > zc_core::fold_kinds(&pos).0 {
+        d.fold_gap0 = zc_core::fold_gap(&d.mesh);
         fix_folds(d);
     }
     d.hard = new_hard;
@@ -1952,28 +1975,71 @@ fn transform_body(d: &mut Doc, a: &Json) -> Result<Json, String> {
     if given("move") && copies == 1.0 {
         let f1 = zc_core::fold_kinds(&d.mesh).0;
         let before = d.undo.last().map(|s| s.mesh.clone());
-        if let (true, Some(m0)) = (f1 > 0, before) {
-            if f1 > zc_core::fold_kinds(&m0).0 {
-                if let Some(g) = zc_core::fold_gap(&d.mesh) {
+        // загибов нет, а дыры есть — лестница сняла загибы, но не дыры
+        // булевой: щель берётся та, что была до лестницы (35/07)
+        let holes = |m: &[f32]| zc_core::open_edge_count(m) + zc_core::non_manifold_edge_count(m);
+        if let Some(m0) = before {
+            let g = if f1 > 0 {
+                if f1 > zc_core::fold_kinds(&m0).0 { zc_core::fold_gap(&d.mesh) } else { None }
+            } else if d.fold_gap0.is_some() && holes(&d.mesh) > 0 {
+                d.fold_gap0
+            } else {
+                None
+            };
+            {
+                if let Some(g) = g {
                     let dv = v3_arg(a, "move")?;
                     let bad = |m: &[f32]| zc_core::open_edge_count(m) + zc_core::non_manifold_edge_count(m);
-                    let mut best: Option<(usize, Doc, Vec<(&'static str, Json)>)> = None;
-                    for sg in [1.0, -1.0] {
-                        let q = |k: usize| js_round((dv[k] + sg * g[k]) * 1000.0) / 1000.0;
+                    // лучшая — меньше дыр, при равных — меньше загибов: с
+                    // одиннадцатой свечой первая попытка на 35/07 даёт 0 загибов
+                    // при 3 открытых рёбрах, а дыры хуже загибов
+                    let b1 = bad(&d.mesh);
+                    let mut best: Option<(usize, usize, Doc, Vec<(&'static str, Json)>)> = None;
+                    // Щель бывает неровной: наклонная стенка FINAL, округлённая
+                    // до 0.001, гуляет по своей плоскости на 6 мкм, и после
+                    // переноса копией (final --seed 21 --first 8) копия лежит
+                    // на внутренней грани оригинала с зазором 0…11 мкм. Сдвиг
+                    // на щель первого загиба совмещает грани только местами —
+                    // 13 загибов остаются. Тогда копия заходит в стенку на
+                    // 0.01 мм дальше совпадения: перекрытие булева сливает
+                    // целиком (0 загибов). Сторону знаем заранее: копия лежит
+                    // по ходу сдвига, значит, к оригиналу — против проекции
+                    // сдвига на щель (другая сторона раскрыла бы щель в 10 мкм
+                    // воздуха без единого загиба). Эта попытка первая: каждая
+                    // булева на FINAL — секунды, а она снимает и ровную щель
+                    let gl = (g[0] * g[0] + g[1] * g[1] + g[2] * g[2]).sqrt();
+                    let dg = dv[0] * g[0] + dv[1] * g[1] + dv[2] * g[2];
+                    let over = (gl + 0.01) / gl;
+                    let s = if dg > 0.0 { -1.0 } else { 1.0 };
+                    let mut tries: Vec<(f64, f64)> = Vec::new();
+                    if gl > 1e-9 && dg != 0.0 {
+                        tries.push((s, over));
+                    }
+                    tries.extend([(1.0, 1.0), (-1.0, 1.0)]);
+                    // последней — перекрытие в другую сторону: на теле из двух
+                    // копий первый загиб бывает не между копией и оригиналом,
+                    // и угадать сторону нельзя (final --seed 35 --first 7: только
+                    // она снимает 3 открытых ребра)
+                    if gl > 1e-9 && dg != 0.0 {
+                        tries.push((-s, over));
+                    }
+                    for &(sg, mk) in &tries {
+                        let q = |k: usize| js_round((dv[k] + sg * (g[k] * mk)) * 1000.0) / 1000.0;
                         let m2 = crate::xform::translation(q(0), q(1), q(2));
                         let mut d2 = d.clone();
                         drop_last(&mut d2);
                         d2.pushes -= 1;
                         let Ok(r2) = apply_body_transform(&mut d2, body.clone(), &[m2], true) else { continue };
-                        let f2 = zc_core::fold_kinds(&d2.mesh).0;
-                        if f2 < best.as_ref().map_or(f1, |b| b.0) && bad(&d2.mesh) <= bad(&d.mesh) {
-                            best = Some((f2, d2, r2));
-                            if f2 == 0 {
+                        let (b2, f2) = (bad(&d2.mesh), zc_core::fold_kinds(&d2.mesh).0);
+                        let (bb, bf) = best.as_ref().map_or((b1, f1), |b| (b.0, b.1));
+                        if b2 < bb || (b2 == bb && f2 < bf) {
+                            best = Some((b2, f2, d2, r2));
+                            if f2 == 0 && b2 == 0 {
                                 break; // вторую сторону не считаем — каждая булева на FINAL секунды
                             }
                         }
                     }
-                    if let Some((_, d2, r2)) = best {
+                    if let Some((_, _, d2, r2)) = best {
                         *d = d2;
                         r = r2;
                     }
@@ -2235,14 +2301,35 @@ fn tidy_after_edit(d: &mut Doc) {
 ///
 /// Зовут импорт, выдавливание, правки граней и рёбер (список `FOLD_GUARD`
 /// в `exec`) и переносы тела
+/// Лестница лечилок. Сначала — на окне вокруг загибов (fold_window: загибы
+/// и 3 кольца соседей): каждая свеча обходит всё тело, и на копии копии
+/// FINAL (110 тысяч треугольников, 33–48 запусков) лестница стоила 11–14 с
+/// на попытку (final --seed 35 --first 7), на окне — доли секунды. Окно не
+/// сняло всех загибов — прежняя лестница по всему телу продолжает с того,
+/// что оставило окно (у края окна свеча видит открытые рёбра). Не с
+/// исходной сетки: на копиях FINAL (21/08, 26/14) лестница по телу с
+/// начала шла той же дорогой, что окно (26 → 22 → … → 11), и во вкладке
+/// стоила 53 с впустую; продолжение в тупике — один проход
 fn fix_folds(d: &mut Doc) {
-    // до шести проходов, каждый обязан убавить загибы (заход 70: на зеркале
+    fold_ladder(d, true);
+    if zc_core::fold_kinds(&d.mesh).0 > 0 {
+        fold_ladder(d, false);
+    }
+}
+/// Проходы лестницы: local — свечи на окне (все свечи на каждом проходе),
+/// иначе — по всему телу, как до окна
+fn fold_ladder(d: &mut Doc, local: bool) {
+    // каждый проход обязан убавить загибы (заход 70: на зеркале
     // final --seed 16 --first 11 три прохода давали 15 → 8 → 6 → 3, а
     // последние три снимает только восьмая свеча на четвёртом)
     // Счёт принятой свечи — счёт сетки следующего прохода (не пересчитываем:
     // на зеркале FINAL в 235 тысяч треугольников это полсекунды на проход)
+    // Проходов до двенадцати. На окне — все свечи на каждом: ранние снимают
+    // по 1–3 загиба за проход (копия копии final --seed 35 --first 7: 71 →
+    // 26 → 20 → 16 → 12 → 5 → 2 → 1 → 0). По телу после шестого прохода —
+    // только одиннадцатая свеча (дешёвая; там же 12 → 3, потом 3 → 1 → 0)
     let mut got: Option<(usize, usize, usize, f64)> = None;
-    for _ in 0..6 {
+    for pass in 0..12 {
         let f0 = got.map_or_else(|| zc_core::fold_kinds(&d.mesh).0, |g| g.0);
         if f0 == 0 {
             return;
@@ -2256,31 +2343,62 @@ fn fix_folds(d: &mut Doc) {
         // свечи по одной, до первой годной (как cands в fixFolds): следующие
         // не считаются — раньше считались все, и годная шестая всё равно
         // ждала седьмую
-        let mesh = &d.mesh;
-        let cands: [&dyn Fn() -> Option<Vec<f32>>; 9] = [
-            &|| zc_core::flip_folds(mesh),
-            &|| zc_core::repair_fold_pairs(mesh, 4).ok().map(|r| zc_core::cleanup_mesh(&r).unwrap_or(r)),
-            &|| zc_core::heal_coplanar_overlaps(mesh).map(|r| zc_core::cleanup_mesh(&r).unwrap_or(r)),
-            &|| zc_core::flip_needles(mesh, 0.05, 12).map(|r| zc_core::cleanup_mesh(&r).unwrap_or(r)),
-            &|| zc_core::weld_vertices(mesh, 0.003).map(|r| zc_core::cleanup_mesh(&r).unwrap_or(r)),
-            &|| {
-                zc_core::retile_folds(mesh).map(|r| {
+        let cands: [fn(&[f32]) -> Option<Vec<f32>>; 12] = [
+            |m| zc_core::flip_folds(m),
+            |m| zc_core::repair_fold_pairs(m, 4).ok().map(|r| zc_core::cleanup_mesh(&r).unwrap_or(r)),
+            |m| zc_core::heal_coplanar_overlaps(m).map(|r| zc_core::cleanup_mesh(&r).unwrap_or(r)),
+            |m| zc_core::flip_needles(m, 0.05, 12).map(|r| zc_core::cleanup_mesh(&r).unwrap_or(r)),
+            |m| zc_core::weld_vertices(m, 0.003).map(|r| zc_core::cleanup_mesh(&r).unwrap_or(r)),
+            |m| {
+                zc_core::retile_folds(m).map(|r| {
                     let r = zc_core::heal_tj_loop(&r, 42).unwrap_or(r);
                     zc_core::cleanup_mesh(&r).unwrap_or(r)
                 })
             },
-            &|| {
-                zc_core::retile_folds_local(mesh).map(|r| {
+            |m| {
+                zc_core::retile_folds_local(m).map(|r| {
                     let r = zc_core::heal_tj_loop(&r, 42).unwrap_or(r);
                     zc_core::cleanup_mesh(&r).unwrap_or(r)
                 })
             },
-            &|| zc_core::flip_fold_needles(mesh).map(|r| zc_core::cleanup_mesh(&r).unwrap_or(r)),
+            |m| zc_core::flip_fold_needles(m).map(|r| zc_core::cleanup_mesh(&r).unwrap_or(r)),
             // девятая: сварка вершин загибов — щель объединения (final --seed 5 --first 9)
-            &|| zc_core::weld_fold_vertices(mesh, 0.003).map(|r| zc_core::cleanup_mesh(&r).unwrap_or(r)),
+            |m| zc_core::weld_fold_vertices(m, 0.003).map(|r| zc_core::cleanup_mesh(&r).unwrap_or(r)),
+            // десятая: та же сварка на 0.006 — игла у вершины на сгибе, отошедшей
+            // от соседней на 4.5–5 мкм (перенос копией, final --seed 32 --first 14)
+            |m| zc_core::weld_fold_vertices(m, 0.006).map(|r| zc_core::cleanup_mesh(&r).unwrap_or(r)),
+            // одиннадцатая: стягивание ребра пары — кромка лезвия, перекошенная
+            // округлением до сетки 0.001 мм (копия копии final --seed 35 --first 7)
+            |m| zc_core::collapse_fold_ridges(m).map(|r| zc_core::cleanup_mesh(&r).unwrap_or(r)),
+            // двенадцатая: разрезка полосы игл вдоль острого ребра (зеркало с
+            // Join на FINAL, final --seed 37 --first 19)
+            |m| zc_core::refan_sliver_strips(m).map(|r| zc_core::cleanup_mesh(&r).unwrap_or(r)),
         ];
-        for c in cands {
-            let Some(m) = c() else { continue };
+        let win = if local { zc_core::fold_window(&d.mesh, FOLD_RINGS) } else { None };
+        let (src, rest): (&[f32], &[f32]) = match &win {
+            Some((sw, r)) if !r.is_empty() => (sw, r),
+            _ => (&d.mesh, &[]),
+        };
+        for (ci, c) in cands.iter().enumerate() {
+            if !local && pass >= 6 && ci != 10 {
+                continue;
+            }
+            let Some(m) = c(src) else { continue };
+            // пара загиба — оба треугольника помечены, и оба в окне: вне
+            // окна загибов нет, и в склеенном теле их не меньше, чем в окне.
+            // Окно не убавило загибов — не склеиваем (тело в 110 тысяч
+            // треугольников склеивать и считать — доли секунды на свечу)
+            if !rest.is_empty() && zc_core::fold_kinds(&m).0 >= f0 {
+                continue;
+            }
+            let m = if rest.is_empty() {
+                m
+            } else {
+                let mut x = Vec::with_capacity(rest.len() + m.len());
+                x.extend_from_slice(rest);
+                x.extend_from_slice(&m);
+                x
+            };
             let f = zc_core::fold_kinds(&m).0;
             if f >= f0 {
                 continue;
@@ -2306,6 +2424,8 @@ fn fix_folds(d: &mut Doc) {
         }
     }
 }
+/// Колец соседей вокруг загибов в окне лестницы (FOLD_RINGS во вкладке)
+const FOLD_RINGS: usize = 3;
 /// healAfterBool: чистка, и лечилки — только если остались щели
 fn heal_after_bool(d: &mut Doc) {
     cleanup(d);
@@ -6434,6 +6554,108 @@ mod tests {
         assert_eq!(zc_core::fold_kinds(&d.mesh).0, 0);
         assert_eq!((zc_core::open_edge_count(&d.mesh), zc_core::non_manifold_edge_count(&d.mesh)), (0, 0));
         assert_eq!(d.undo.len(), u0 + 1, "одна правка — один шаг отмены");
+    }
+    #[test]
+    fn a_copy_on_an_uneven_gap_overlaps_the_wall() {
+        // перенос копией на FINAL: наклонная стенка копии ложится на
+        // внутреннюю грань оригинала с зазором 0…11 мкм (стенка гуляет по
+        // плоскости на 6 мкм) — сдвиг на щель первого загиба оставлял 13
+        // загибов; копия заходит в стенку на 0.01 мм дальше совпадения
+        let path = format!("{}/tests/fixtures/bench_final.3mf", env!("CARGO_MANIFEST_DIR")).replace('\\', "/");
+        let mut d = Doc::empty(0);
+        import_3mf(&mut d, &Json::parse(&format!(r#"{{"path":"{}"}}"#, path)).unwrap()).unwrap();
+        transform_body(&mut d, &Json::parse(r#"{"move":[3.88,1.12,-3.77],"copies":1}"#).unwrap()).unwrap();
+        assert_eq!(zc_core::fold_kinds(&d.mesh).0, 0);
+        assert_eq!((zc_core::open_edge_count(&d.mesh), zc_core::non_manifold_edge_count(&d.mesh)), (0, 0));
+    }
+    #[test]
+    fn a_needle_by_a_crease_vertex_is_welded() {
+        // перенос копией на FINAL: вершина у сгиба отходит от соседней на
+        // 4.5–5 мкм, и игла нулевой площади вдоль сгиба выворачивается —
+        // 3 загиба; любая другая лечилка вскрывает 3 ребра, а сварка вершин
+        // загибов на 0.006 мм снимает все (десятая свеча fix_folds)
+        let path = format!("{}/tests/fixtures/bench_final.3mf", env!("CARGO_MANIFEST_DIR")).replace('\\', "/");
+        let mut d = Doc::empty(0);
+        import_3mf(&mut d, &Json::parse(&format!(r#"{{"path":"{}"}}"#, path)).unwrap()).unwrap();
+        transform_body(&mut d, &Json::parse(r#"{"move":[-3.64,-0.46,-0.1],"copies":1}"#).unwrap()).unwrap();
+        assert_eq!(zc_core::fold_kinds(&d.mesh).0, 0);
+        assert_eq!((zc_core::open_edge_count(&d.mesh), zc_core::non_manifold_edge_count(&d.mesh)), (0, 0));
+    }
+    #[test]
+    fn a_blade_tip_out_of_a_copy_is_collapsed() {
+        // копия копии на FINAL: из-под второй копии на 20 мкм торчит кончик
+        // клина ~5.5° длиной 10 мм; вершины кромки — на сетке 0.001 мм через
+        // 12 мкм, и узкие треугольники у кромки перекошены округлением —
+        // 10 пар меряются раствором меньше 3°, ещё одна — игла на стыке
+        // грани x = −1.476. Было 11 загибов; одиннадцатая свеча fix_folds
+        // стягивает рёбра пар
+        let path = format!("{}/tests/fixtures/bench_final.3mf", env!("CARGO_MANIFEST_DIR")).replace('\\', "/");
+        let mut d = Doc::empty(0);
+        import_3mf(&mut d, &Json::parse(&format!(r#"{{"path":"{}"}}"#, path)).unwrap()).unwrap();
+        transform_body(&mut d, &Json::parse(r#"{"move":[0.35,2.02,-4.68],"copies":1}"#).unwrap()).unwrap();
+        transform_body(&mut d, &Json::parse(r#"{"move":[-3.48,4.91,3.61],"copies":1}"#).unwrap()).unwrap();
+        assert_eq!(zc_core::fold_kinds(&d.mesh).0, 0);
+        assert_eq!((zc_core::open_edge_count(&d.mesh), zc_core::non_manifold_edge_count(&d.mesh)), (0, 0));
+    }
+    #[test]
+    fn a_concave_bevel_on_the_shelf_leaves_no_folds() {
+        // фаска вогнутого ребра полки: прижатие торца добавки (flush_caps)
+        // переводит вершину через диагональ соседней грани — треугольник
+        // выворачивается, 2 загиба (--seed 30 --first 19 и --seed 37
+        // --first 2); лестница fix_folds в exec снимает их
+        let path = format!("{}/tests/fixtures/bench_shelf.3mf", env!("CARGO_MANIFEST_DIR")).replace('\\', "/");
+        for args in [r#"{"points":[[22.877,43.0,49.9475]],"size":0.74,"segments":3}"#, r#"{"points":[[46.1025,33.0915,67.836]],"size":0.85,"segments":1}"#] {
+            let mut d = Doc::empty(0);
+            import_3mf(&mut d, &Json::parse(&format!(r#"{{"path":"{}"}}"#, path)).unwrap()).unwrap();
+            let v0 = mesh_volume(&d.mesh);
+            exec(&mut d, "bevel_edges", &Json::parse(args).unwrap()).unwrap();
+            assert_eq!(zc_core::fold_kinds(&d.mesh).0, 0);
+            assert_eq!((zc_core::open_edge_count(&d.mesh), zc_core::non_manifold_edge_count(&d.mesh)), (0, 0));
+            assert!(mesh_volume(&d.mesh) > v0);
+        }
+    }
+    #[test]
+    fn a_sliver_strip_after_a_mirror_is_recut() {
+        // зеркало с Join на FINAL после фаски и отверстия: вдоль острого
+        // ребра стенки цепочка вершин против одного длинного ребра, щель
+        // забита иглами, одна вершина отошла на 2 мкм — 2 загиба
+        // (--seed 37 --first 19); снимает двенадцатая свеча
+        let path = format!("{}/tests/fixtures/bench_final.3mf", env!("CARGO_MANIFEST_DIR")).replace('\\', "/");
+        let mut d = Doc::empty(0);
+        import_3mf(&mut d, &Json::parse(&format!(r#"{{"path":"{}"}}"#, path)).unwrap()).unwrap();
+        exec(&mut d, "bevel_edges", &Json::parse(r#"{"points":[[108.3,195.714,16.5745]],"size":0.68,"segments":1}"#).unwrap()).unwrap();
+        exec(&mut d, "add_hole", &Json::parse(r#"{"point":[107.7399,150.49,10.4276],"normal":[0.0,1.0,0.0],"diameter":5.3,"depth":7.8}"#).unwrap()).unwrap();
+        exec(&mut d, "mirror_body", &Json::parse(r#"{"plane_point":[70.8891,97.8824,2.0],"plane_normal":[1,0,0],"mode":"join"}"#).unwrap()).unwrap();
+        assert_eq!(zc_core::fold_kinds(&d.mesh).0, 0);
+        assert_eq!((zc_core::open_edge_count(&d.mesh), zc_core::non_manifold_edge_count(&d.mesh)), (0, 0));
+    }
+    #[test]
+    fn a_rotate_after_a_copy_leaves_no_folds_on_final() {
+        // копия, затем поворот: в стрессе (--seed 24 --first 6 и --seed 26
+        // --first 14) поворот давал 1 загиб; на нынешней лестнице и повторе
+        // копии (19.12.2026) — чисто. Цепочки целиком, как в отчёте
+        let path = format!("{}/tests/fixtures/bench_final.3mf", env!("CARGO_MANIFEST_DIR")).replace('\\', "/");
+        let chains: [&[(&str, &str)]; 2] = [
+            &[
+                ("sweep_profile", r#"{"profile":[[107.55,96.5677,36.7298],[107.55,94.6677,36.7298],[105.65,94.6677,36.7298],[105.65,96.5677,36.7298]],"path":[[106.6,95.6177,36.7298],[106.6,95.6177,25.139],[106.6,86.1393,25.139]],"operation":"cut"}"#),
+                ("transform_body", r#"{"move":[-2.16,-1.59,3.39],"copies":1}"#),
+                ("transform_body", r#"{"rotate":{"axis":[0,1,0],"angle":30}}"#),
+            ],
+            &[
+                ("transform_body", r#"{"move":[2.0,-3.86,3.62],"copies":1}"#),
+                ("transform_body", r#"{"rotate":{"axis":[0,0,1],"angle":90}}"#),
+                ("transform_body", r#"{"rotate":{"axis":[1,0,0],"angle":30}}"#),
+            ],
+        ];
+        for chain in chains {
+            let mut d = Doc::empty(0);
+            import_3mf(&mut d, &Json::parse(&format!(r#"{{"path":"{}"}}"#, path)).unwrap()).unwrap();
+            for (tool, args) in chain {
+                exec(&mut d, tool, &Json::parse(args).unwrap()).unwrap();
+                assert_eq!(zc_core::fold_kinds(&d.mesh).0, 0, "{} {}", tool, args);
+                assert_eq!((zc_core::open_edge_count(&d.mesh), zc_core::non_manifold_edge_count(&d.mesh)), (0, 0));
+            }
+        }
     }
     #[test]
     fn rotate_30_and_copy_leave_no_folds_on_final() {

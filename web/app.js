@@ -3999,6 +3999,7 @@ function layFlatOnFace(n){
 }
 
 function applyBodyTransform(tris, mats, keep){
+  profMark(null);
   const pos = mesh.geometry.attributes.position.array, nT = pos.length / 9;
   if(!nT) throw new Error('the model is empty');
   const body = tris || Array.from({length: nT}, (_, i) => i);
@@ -4009,6 +4010,7 @@ function applyBodyTransform(tris, mats, keep){
   for(let t=0;t<nT;t++) if(keep || !inBody[t]) cur.push([V(pos, t*9), V(pos, t*9+3), V(pos, t*9+6)]);
   const boxOf = list => { const b = new THREE.Box3(); for(const t of list) for(const p of t) b.expandByPoint(p); return b; };
   const v0 = meshVolumeOf(pos), snap = takeSnapshot();
+  profMark('setup');
   let usedBool = false;
   for(const M of mats){
     const piece = bodyTrisTransformed(pos, body, M);
@@ -4016,13 +4018,14 @@ function applyBodyTransform(tris, mats, keep){
     const pb = boxOf(piece).expandByScalar(0.01), tb0 = new THREE.Box3();
     const touches = cur.some(t => { tb0.makeEmpty(); tb0.expandByPoint(t[0]); tb0.expandByPoint(t[1]); tb0.expandByPoint(t[2]); return tb0.intersectsBox(pb); });
     if(touches){
-      const arr = meshBooleanAuto(cur, piece, 'union');
+      const arr = profT('bool', () => meshBooleanAuto(cur, piece, 'union'));
       usedBool = geomLastEngine;
       cur = [];
       for(let o=0;o<arr.length;o+=9) cur.push([V(arr, o), V(arr, o+3), V(arr, o+6)]);
     } else cur = cur.concat(piece);
   }
   if(!cur.length) throw new Error('the result is empty');
+  profMark('pieces+bool');
   // линии и жёсткие рёбра на теле: концы и середина лежат на его треугольниках
   const bbox = bodyBox(pos, body).expandByScalar(0.05);
   const a = new THREE.Vector3(), b = new THREE.Vector3(), c = new THREE.Vector3(), tri = new THREE.Triangle(), q = new THREE.Vector3(), tb = new THREE.Box3();
@@ -4049,6 +4052,7 @@ function applyBodyTransform(tris, mats, keep){
   };
   const newGuides = moveSegs(guides, (g, A, B) => ({a: A, b: B, noExt: g.noExt, curve: g.curve}));
   const newHard = moveSegs(hardEdges, (h, A, B) => ({a: A, b: B}));
+  profMark('guides');
   // покраска и поверхности скруглений тела переезжают вместе с ним (копии —
   // тоже): раньше перенос, поворот, зеркало теряли покраску — точка грани
   // оставалась на старом месте. Решаем по старой сетке, пока она на месте
@@ -4091,9 +4095,11 @@ function applyBodyTransform(tris, mats, keep){
   const arr = new Float32Array(cur.length * 9);
   let o = 0;
   for(const t of cur) for(const p of t){ arr[o++] = p.x; arr[o++] = p.y; arr[o++] = p.z; }
+  profMark('paints');
   pushHistory(snap);
   setMeshFromArray(arr);
   cleanupMesh();
+  profMark('cleanup');
   // Хвост после булевой считается дважды — с лечилкой и без, — и берётся тот,
   // у кого меньше открытых и немногообразных рёбер (при равенстве — загибов).
   // healAll бралась без всякой проверки, а она не всегда лечит: на зеркале
@@ -4105,8 +4111,8 @@ function applyBodyTransform(tris, mats, keep){
   // не она сама, а итог хвоста (бит в бит с applyBodyTransform в doc.rs)
   const finishTail = () => {
     if(usedBool){
-      tidyAfterBool(); // копии срослись — щепки по линии стыка
-      fixFoldPairs();  // и сложенные лоскуты, которые булева оставила
+      profT('tidyAfterBool', () => tidyAfterBool()); // копии срослись — щепки по линии стыка
+      profT('fixFoldPairs', () => fixFoldPairs());   // и сложенные лоскуты, которые булева оставила
     }
     return mesh.geometry.attributes.position.array.slice();
   };
@@ -4114,9 +4120,14 @@ function applyBodyTransform(tris, mats, keep){
   const m2 = mesh.geometry.attributes.position.array.slice();
   let healed = null, hs = null;
   if(openEdgeCount() > 0){
-    healAll();
+    // хвост с лечилкой дочищается, только если она не прибавила открытых и
+    // немногообразных рёбер (на 35/07 — 3 → 1279, и чистка шла впустую;
+    // бит в бит с applyBodyTransform в doc.rs)
+    const t0 = openEdgeCount() + nonManifoldEdgeCount();
+    profT('healAll', () => healAll());
     if(!(mesh.geometry.attributes.position.array.length === m2.length &&
-         mesh.geometry.attributes.position.array.every((x, i) => x === m2[i]))){
+         mesh.geometry.attributes.position.array.every((x, i) => x === m2[i])) &&
+       openEdgeCount() + nonManifoldEdgeCount() <= t0){
       healed = finishTail(); hs = score();
     }
     setMeshFromArray(m2);
@@ -4133,7 +4144,7 @@ function applyBodyTransform(tris, mats, keep){
   // поверх лучшего, уже вычищенного хвоста: второй tidyAfterBool на FINAL — секунды
   setMeshFromArray(best.slice());
   if(bs[0] > 0 && openEdgeCount() > 0){
-    healTJLoop(42); cleanupMesh();
+    profT('healTJLoop', () => { healTJLoop(42); cleanupMesh(); });
     const t = mesh.geometry.attributes.position.array;
     if(!(t.length === best.length && t.every((x, i) => x === best[i]))){
       const ts = score();
@@ -4141,12 +4152,18 @@ function applyBodyTransform(tris, mats, keep){
     }
   }
   setMeshFromArray(best);
+  profMark('tails');
   // загибы, которых до команды не было (поворот на произвольный угол
   // выворачивает щепку округлением), — та же лестница, что у импорта и
   // выдавливания (бит в бит с applyBodyTransform в doc.rs)
   // («до» — по снимку и только если после они вообще есть)
   const folds1 = foldKinds(mesh.geometry.attributes.position.array)[0];
-  if(folds1 > 0 && folds1 > foldKinds(snap.pos)[0]) fixFolds();
+  lastFoldGap = null;
+  if(folds1 > 0 && folds1 > foldKinds(snap.pos)[0]){
+    lastFoldGap = foldGap(mesh.geometry.attributes.position.array);
+    fixFolds();
+  }
+  profMark('folds');
   hardEdges = newHard;
   paints = newPaints; curvedSurfs = newSurfs;
   restoreGuides(newGuides);
@@ -4154,7 +4171,10 @@ function applyBodyTransform(tris, mats, keep){
   if(!modified){ modified = true; s_mod.textContent = 'yes'; }
   clearEdgeSel(); deselect(); hidePatch(); ppPatch = null;
   extractEdges();
-  return Object.assign({volume_change_mm3: +(meshVolumeOf(mesh.geometry.attributes.position.array) - v0).toFixed(3)}, zcSummary());
+  profMark('edges');
+  const ret = Object.assign({volume_change_mm3: +(meshVolumeOf(mesh.geometry.attributes.position.array) - v0).toFixed(3)}, zcSummary());
+  profMark('summary');
+  return ret;
 }
 // тело под точкой на поверхности (для MCP): null — вся модель
 function zcBodyAt(point){
@@ -10166,6 +10186,9 @@ function csgClusters(tris){
   return groups.map(g => g.ts);
 }
 let lastBoolPath = ''; // 'exact' | 'bsp' — для отладки и тестов
+// вектор щели (foldGap) последнего переноса тела до лестницы лечилок (как
+// fold_gap0 в doc.rs; копия копии final --seed 35 --first 7)
+let lastFoldGap = null;
 // useManifold — точную булеву считает Manifold (все инструменты передают
 // true); без него — meshBoolean
 function csgUnion(aTris, bTris, useManifold){
@@ -20073,7 +20096,8 @@ const ZC_COMMANDS = {
           .multiply(new THREE.Matrix4().makeTranslation(-C.x, -C.y, -C.z));
         mats = Array.from({length: Math.max(1, copies)}, (_, k) => step(k));
       } else throw new Error('give move [dx, dy, dz], scale or rotate {axis, angle}');
-      let r = applyBodyTransform(tris, mats, copies > 0);
+      let r = profT('copy', () => applyBodyTransform(tris, mats, copies > 0));
+      if(zcProfLog) zcProfLog.push(['-> folds ' + foldKinds(mesh.geometry.attributes.position.array)[0] + ' holes ' + (openEdgeCount() + nonManifoldEdgeCount()), 0]);
       // Копия легла гранью ближе 0.01 мм к грани оригинала: булева отдаёт
       // тонкую воздушную щель — загиб, которого не берёт ни одна лечилка.
       // Сварка: копия сдвигается на эту щель (в обе стороны, до 0.001) и
@@ -20083,22 +20107,40 @@ const ZC_COMMANDS = {
       if(a.move != null && copies === 1){
         const cur = () => mesh.geometry.attributes.position.array;
         const f1 = foldKinds(cur())[0], s0 = undoStack[undoStack.length - 1];
-        const g = f1 > 0 && s0 && f1 > foldKinds(s0.pos)[0] ? foldGap(cur()) : null;
+        // загибов нет, а дыры есть — щель та, что была до лестницы (35/07)
+        const g = f1 > 0 ? (s0 && f1 > foldKinds(s0.pos)[0] ? foldGap(cur()) : null)
+          : (s0 && lastFoldGap && openEdgeCount() + nonManifoldEdgeCount() > 0 ? lastFoldGap : null);
         if(g){
           const d = zcV3(a.move, 'move');
           const bad = () => openEdgeCount() + nonManifoldEdgeCount();
           const bad1 = bad();
-          let best = {f: f1, snap: takeSnapshot(), r, lb: lastBoolPath};
-          for(const sg of [1, -1]){
+          // лучшая — меньше дыр, при равных — меньше загибов (как doc.rs)
+          let best = {f: f1, b: bad1, snap: takeSnapshot(), r, lb: lastBoolPath};
+          // Щель бывает неровной (наклонная стенка FINAL гуляет на 6 мкм,
+          // final --seed 21 --first 8): если сдвиг на щель не снял всё, копия
+          // заходит в стенку на 0.01 мм дальше совпадения — к оригиналу, то
+          // есть против проекции сдвига на щель; эта попытка первая (бит в
+          // бит с doc.rs)
+          const gl = Math.sqrt(g[0] * g[0] + g[1] * g[1] + g[2] * g[2]);
+          const dg = d.x * g[0] + d.y * g[1] + d.z * g[2];
+          const over = (gl + 0.01) / gl;
+          const tries = [];
+          if(gl > 1e-9 && dg !== 0) tries.push([dg > 0 ? -1 : 1, over]);
+          tries.push([1, 1], [-1, 1]);
+          // последней — перекрытие в другую сторону (final --seed 35 --first 7)
+          if(gl > 1e-9 && dg !== 0) tries.push([dg > 0 ? 1 : -1, over]);
+          for(const [sg, mk] of tries){
             undo(true); undoPushes--;
-            const q = k => Math.round(([d.x, d.y, d.z][k] + sg * g[k]) * 1000) / 1000;
+            const q = k => Math.round(([d.x, d.y, d.z][k] + sg * (g[k] * mk)) * 1000) / 1000;
             let r2;
-            try { r2 = applyBodyTransform(tris, [new THREE.Matrix4().makeTranslation(q(0), q(1), q(2))], true); }
+            if(zcProfLog) zcProfLog.push(['retry ' + sg + ' x' + mk.toFixed(3), 0]);
+            try { r2 = profT('copy', () => applyBodyTransform(tris, [new THREE.Matrix4().makeTranslation(q(0), q(1), q(2))], true)); }
             catch(e){ undoStack.push(s0); continue; }
-            const f2 = foldKinds(cur())[0];
-            if(f2 < best.f && bad() <= bad1){
-              best = {f: f2, snap: takeSnapshot(), r: r2, lb: lastBoolPath};
-              if(!f2) break;   // вторую сторону не считаем
+            const f2 = foldKinds(cur())[0], b2 = bad();
+            if(zcProfLog) zcProfLog.push(['-> folds ' + f2 + ' holes ' + b2, 0]);
+            if(b2 < best.b || (b2 === best.b && f2 < best.f)){
+              best = {f: f2, b: b2, snap: takeSnapshot(), r: r2, lb: lastBoolPath};
+              if(!f2 && !b2) break;   // вторую сторону не считаем
             }
           }
           undoStack[undoStack.length - 1] = s0;   // тот же снимок: к нему привязана история
@@ -20307,8 +20349,10 @@ function zcToolList(){
 // только у правок граней и рёбер (FOLD_GUARD) — у transform_body загибы
 // другого происхождения, это открытый баг №2, и запрет его бы спрятал, а не
 // вылечил. Бит в бит с HEALTH_GUARD и FOLD_GUARD в doc.rs
-const HEALTH_GUARD = ['extrude_face', 'cut_through', 'cut_plane', 'add_text', 'shell_body', 'move_edge', 'mirror_body'];
-const FOLD_GUARD = ['extrude_face', 'cut_through', 'cut_plane', 'add_text', 'shell_body', 'move_edge'];
+// bevel_edges — с 19.12.2026: прижатие торца вогнутой добавки выворачивает
+// треугольник соседней грани (полка --seed 30 --first 19, --seed 37 --first 2)
+const HEALTH_GUARD = ['extrude_face', 'cut_through', 'cut_plane', 'add_text', 'shell_body', 'move_edge', 'mirror_body', 'bevel_edges'];
+const FOLD_GUARD = ['extrude_face', 'cut_through', 'cut_plane', 'add_text', 'shell_body', 'move_edge', 'bevel_edges'];
 // pattern {count, axis_point, axis, angle}: команда строит тело один раз,
 // а режет/добавляет его count раз по кругу — одной операцией и одним шагом
 // отмены (плавники по стенке, отверстия по фланцу)
@@ -20520,11 +20564,14 @@ async function zcRun(name, args){
   // модели и снимок экрана инструмент не трогают
   if(activeTool && !ZC_READONLY.includes(name)) setActiveTool(null);
   const a = args || {};
+  const tRun = zcProfLog ? performance.now() : 0;
   const rec = !zcReplaying && !ZC_NO_RECORD.has(name);
   if(rec && name !== 'new_shape') zcHistSync();
+  if(zcProfLog) zcProfLog.push(['run ' + name + ' histSync', Math.round(performance.now() - tRun)]);
   let res;
   zcCmdDepth++;
   if(!ZC_READONLY.includes(name)) sessionGen++;
+  const tExec = zcProfLog ? performance.now() : 0;
   try{ res = await zcExec(name, a); }
   finally{
     // правка агента — в автосохранение и общий сеанс, как правка мышью.
@@ -20550,6 +20597,7 @@ async function zcRun(name, args){
     zcHistMark();
     if(res && typeof res === 'object' && !Array.isArray(res)) res.history_step = zcHist.length - 1;
   }
+  if(zcProfLog) zcProfLog.push(['run ' + name + ' exec', Math.round(performance.now() - tExec)], ['run ' + name + ' total', Math.round(performance.now() - tRun)]);
   return res;
 }
 // Выбор граней и рёбер по смыслу — бит в бит с src/select.rs (там же

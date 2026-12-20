@@ -477,6 +477,69 @@ pub fn fold_tris(pos: &[f32]) -> Vec<bool> {
     m
 }
 
+/// `foldWindow(pos, rings)`: окно лестницы лечилок — треугольники загибов
+/// и `rings` колец соседей по вершинам (вершины — по сетке 0.001 мм), и
+/// остальное тело. Оба куска — в порядке треугольников. Лечилки обходят
+/// всё тело на каждый запуск, и на копии копии FINAL (110 тысяч
+/// треугольников, 33–48 запусков на лестницу) это 11–14 с из каждой
+/// попытки (final --seed 35 --first 7). `None` — загибов нет.
+/// Бит в бит с foldWindow (web/geom.js)
+pub fn fold_window(pos: &[f32], rings: usize) -> Option<(Vec<f32>, Vec<f32>)> {
+    let only = fold_tris(pos);
+    if !only.iter().any(|&x| x) {
+        return None;
+    }
+    let nt = pos.len() / 9;
+    let mut ids: FxMap<(i64, i64, i64), u32> = FxMap::default();
+    let mut corner: Vec<u32> = Vec::with_capacity(nt * 3);
+    for c in 0..nt * 3 {
+        let o = c * 3;
+        let n = ids.len() as u32;
+        corner.push(*ids.entry(key_of(pos[o] as f64, pos[o + 1] as f64, pos[o + 2] as f64)).or_insert(n));
+    }
+    let nv = ids.len();
+    let mut vt: Vec<Vec<u32>> = vec![Vec::new(); nv];
+    for t in 0..nt {
+        for j in 0..3 {
+            vt[corner[t * 3 + j] as usize].push(t as u32);
+        }
+    }
+    let mut inset = vec![false; nv];
+    let mut front: Vec<u32> = Vec::new();
+    for t in 0..nt {
+        if only[t] {
+            for j in 0..3 {
+                let v = corner[t * 3 + j];
+                if !inset[v as usize] {
+                    inset[v as usize] = true;
+                    front.push(v);
+                }
+            }
+        }
+    }
+    for _ in 0..rings {
+        let mut next: Vec<u32> = Vec::new();
+        for &v in &front {
+            for &t in &vt[v as usize] {
+                for j in 0..3 {
+                    let c = corner[t as usize * 3 + j];
+                    if !inset[c as usize] {
+                        inset[c as usize] = true;
+                        next.push(c);
+                    }
+                }
+            }
+        }
+        front = next;
+    }
+    let (mut sub, mut rest) = (Vec::new(), Vec::new());
+    for t in 0..nt {
+        let w = (0..3).any(|j| inset[corner[t * 3 + j] as usize]);
+        (if w { &mut sub } else { &mut rest }).extend_from_slice(&pos[t * 9..t * 9 + 9]);
+    }
+    Some((sub, rest))
+}
+
 fn fold_scan(pos: &[f32], mut mark: Option<&mut Vec<bool>>) -> (usize, usize) {
     let (cid, _) = crate::cracks::corner_ids(pos);
     let mut edges: FxMap<u64, Pair> = FxMap::default();
@@ -921,8 +984,15 @@ pub fn bevel_finish(arr: &[f32], prot: &Protect, lock: &Lock) -> Vec<f32> {
 /// больше открытых или немногообразных рёбер или загибов, либо объём ушёл
 /// дальше max(0.05, |V|·1e-6) мм³ (дугу скругления двигать нельзя). None —
 /// сетка та же.
+///
+/// Объём ушёл за допуск уже после прохода — отказ сразу, без оставшихся
+/// проходов: tidy_slivers держит объём в 5e-4·|V| (на FINAL ~150 мм³), а
+/// здесь допуск 1e-6·|V| (~0.3 мм³), и на переносе копией FINAL первый
+/// проход сдвигал объём на 2–26 мм³, следующие — только дальше; три прохода
+/// из четырёх шли в откат впустую (4–6 с на сервере, 8–10 с во вкладке)
 pub fn tidy_after_bool(pos: &[f32], lock: &Lock) -> Option<Vec<f32>> {
     let (o0, n0, f0, v0) = (open_edge_count(pos), non_manifold_edge_count(pos), folded_edge_count(pos), volume(pos));
+    let tol = if 0.05 > v0.abs() * 1e-6 { 0.05 } else { v0.abs() * 1e-6 };
     let mut cur = pos.to_vec();
     for _ in 0..4 {
         let n = cur.len();
@@ -932,8 +1002,10 @@ pub fn tidy_after_bool(pos: &[f32], lock: &Lock) -> Option<Vec<f32>> {
         if cur.len() == n {
             break;
         }
+        if (volume(&cur) - v0).abs() > tol {
+            return None;
+        }
     }
-    let tol = if 0.05 > v0.abs() * 1e-6 { 0.05 } else { v0.abs() * 1e-6 };
     if open_edge_count(&cur) > o0 || non_manifold_edge_count(&cur) > n0 || folded_edge_count(&cur) > f0 || (volume(&cur) - v0).abs() > tol {
         return None;
     }
