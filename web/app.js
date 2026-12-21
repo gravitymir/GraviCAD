@@ -4151,6 +4151,16 @@ function applyBodyTransform(tris, mats, keep){
       if(less(ts, bs)){ best = t.slice(); bs = ts; }
     }
   }
+  // четвёртый — сварка краёв дыр ближе 1.1 мкм: поворот на 30° клал на
+  // одну прямую вершины щепки в микроне друг от друга, и оставались дыры-
+  // треугольники, которых Т-стыки не берут (final --seed 60 --first 15;
+  // бит в бит с doc.rs)
+  setMeshFromArray(best.slice());
+  if(bs[0] > 0 && openEdgeCount() > 0 && weldOpenVertices(0.0011)){
+    cleanupMesh();
+    const ts = score();
+    if(less(ts, bs)){ best = mesh.geometry.attributes.position.array.slice(); bs = ts; }
+  }
   setMeshFromArray(best);
   profMark('tails');
   // загибы, которых до команды не было (поворот на произвольный угол

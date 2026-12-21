@@ -911,16 +911,141 @@ pub fn solid_bool_finish_local(out: &[f32], body: &[f32], lo: V3, hi: V3, lock: 
         }
     }
     let fs = fold_kinds(&spliced).0;
-    let (vo, vs) = (volume(out), volume(&spliced));
-    if fs >= ff || open_edge_count(&spliced) > 0 || non_manifold_edge_count(&spliced) > 0 {
-        return Ok(full);
-    }
+    let vo = volume(out);
     // объём сверяем с самой булевой, а не с хвостом: хвост по всей сетке и
     // объём вдали менял
-    if (vs - vo).abs() > 0.05f64.max(vo.abs() * 1e-5) {
-        return Ok(full);
+    let tol = 0.05f64.max(vo.abs() * 1e-5);
+    if fs < ff && open_edge_count(&spliced) == 0 && non_manifold_edge_count(&spliced) == 0 && (volume(&spliced) - vo).abs() <= tol {
+        return Ok(spliced);
     }
-    Ok(spliced)
+    // Вклейка по рамке не сошлась: хвост сдвинул вершины треугольников,
+    // которые рамку пересекают, и на границе остаются щели. Тогда откатываем
+    // не по рамке, а по кускам самого хвоста: треугольники, которые он убрал
+    // из булевой и которые добавил, связываются через общие вершины в куски;
+    // кусок, целиком лежащий вдали от инструмента, возвращается каким был в
+    // булевой. Граница куска — нетронутые треугольники, шва нет. Заметание
+    // после двух копий FINAL (final --seed 35 --first 7, шаг 2): хвост убирал
+    // 27 тысяч треугольников по всему телу и сплющивал щепки на стыках копий
+    // в 8 загибов, вклейка по рамке давала 26 открытых рёбер
+    if let Some(r) = revert_far_patches(out, &full, &near) {
+        // объём: откат возвращает куски булевой, так что уводить его от
+        // булевой дальше, чем весь хвост, он не должен (на 35/07 хвост ушёл
+        // на 11.3 мм³, откат — на 3.3 при допуске вклейки 3.06)
+        let tol_r = tol.max((volume(&full) - vo).abs());
+        if fold_kinds(&r).0 < ff && open_edge_count(&r) == 0 && non_manifold_edge_count(&r) == 0 && (volume(&r) - vo).abs() <= tol_r {
+            return Ok(r);
+        }
+    }
+    Ok(full)
+}
+
+/// Куски хвоста булевой вдали от инструмента — обратно как в булевой
+/// (`solid_bool_finish_local`). None — откатывать нечего
+fn revert_far_patches(out: &[f32], full: &[f32], near: &dyn Fn(&[f32]) -> bool) -> Option<Vec<f32>> {
+    // треугольник — девять битовых слов, повёрнутый так, чтобы первой шла
+    // наименьшая вершина (обход сохраняется)
+    let tkey = |t: &[f32]| -> [u32; 9] {
+        let v: [[u32; 3]; 3] = std::array::from_fn(|k| std::array::from_fn(|i| t[k * 3 + i].to_bits()));
+        let s = (0..3).min_by_key(|&k| v[k]).unwrap();
+        std::array::from_fn(|j| v[(s + j / 3) % 3][j % 3])
+    };
+    let mut cnt: FxMap<[u32; 9], i64> = FxMap::default();
+    for t in full.chunks_exact(9) {
+        *cnt.entry(tkey(t)).or_default() += 1;
+    }
+    // убранные хвостом — из out, которых нет в full (с кратностью)
+    let mut removed: Vec<usize> = Vec::new();
+    for (i, t) in out.chunks_exact(9).enumerate() {
+        let c = cnt.entry(tkey(t)).or_default();
+        if *c > 0 {
+            *c -= 1;
+        } else {
+            removed.push(i);
+        }
+    }
+    // добавленные — из full, которых не осталось после вычета out
+    let mut added: Vec<usize> = Vec::new();
+    for (i, t) in full.chunks_exact(9).enumerate() {
+        let c = cnt.entry(tkey(t)).or_default();
+        if *c > 0 {
+            *c -= 1;
+            added.push(i);
+        }
+    }
+    if removed.is_empty() && added.is_empty() {
+        return None;
+    }
+    // куски: связность через общие вершины (по битам)
+    let n = removed.len() + added.len();
+    let tri = |j: usize| -> &[f32] {
+        if j < removed.len() {
+            let i = removed[j];
+            &out[i * 9..i * 9 + 9]
+        } else {
+            let i = added[j - removed.len()];
+            &full[i * 9..i * 9 + 9]
+        }
+    };
+    let mut parent: Vec<usize> = (0..n).collect();
+    fn find(p: &mut [usize], mut x: usize) -> usize {
+        while p[x] != x {
+            p[x] = p[p[x]];
+            x = p[x];
+        }
+        x
+    }
+    let mut first: FxMap<[u32; 3], usize> = FxMap::default();
+    for j in 0..n {
+        let t = tri(j);
+        for k in 0..3 {
+            let vk: [u32; 3] = std::array::from_fn(|i| t[k * 3 + i].to_bits());
+            match first.get(&vk) {
+                Some(&o) => {
+                    let (a, b) = (find(&mut parent, j), find(&mut parent, o));
+                    if a != b {
+                        parent[a] = b;
+                    }
+                }
+                None => {
+                    first.insert(vk, j);
+                }
+            }
+        }
+    }
+    let mut is_near = vec![false; n];
+    for j in 0..n {
+        if near(tri(j)) {
+            let r = find(&mut parent, j);
+            is_near[r] = true;
+        }
+    }
+    let far = |p: &mut [usize], j: usize| !is_near[find(p, j)];
+    let mut drop = vec![false; full.len() / 9];
+    let mut back: Vec<usize> = Vec::new();
+    let mut any = false;
+    for j in 0..n {
+        if far(&mut parent, j) {
+            any = true;
+            if j < removed.len() {
+                back.push(removed[j]);
+            } else {
+                drop[added[j - removed.len()]] = true;
+            }
+        }
+    }
+    if !any {
+        return None;
+    }
+    let mut r: Vec<f32> = Vec::with_capacity(full.len() + back.len() * 9);
+    for (i, t) in full.chunks_exact(9).enumerate() {
+        if !drop[i] {
+            r.extend_from_slice(t);
+        }
+    }
+    for i in back {
+        r.extend_from_slice(&out[i * 9..i * 9 + 9]);
+    }
+    Some(r)
 }
 
 /// Хвост `bevelRoundCore` для одного порядка: `arr` — тело после булевых,

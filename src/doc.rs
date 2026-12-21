@@ -1696,6 +1696,20 @@ fn apply_body_transform(d: &mut Doc, tris: Option<Vec<usize>>, mats: &[crate::xf
             }
         }
     }
+    // четвёртый — сварка краёв дыр ближе 1.1 мкм: поворот на 30° тела из
+    // двух копий FINAL (final --seed 60 --first 15) клал на одну прямую
+    // вершины щепки, лежавшие в микроне друг от друга, — щепка становилась
+    // плоской (не грань), и оставались дыры-треугольники из ребра 1.99 мм
+    // против 1.989 + 0.001; Т-стыки их не берут (точка у самого конца), а
+    // сварка двух вершин закрывает (6 открытых → 0, объём тот же)
+    if score(&best).0 > 0 && zc_core::open_edge_count(&best) > 0 {
+        if let (Some(w), _) = zc_core::weld_open_vertices(&best, 0.0011) {
+            let w = zc_core::cleanup_mesh(&w).unwrap_or(w);
+            if score(&w) < score(&best) {
+                best = w;
+            }
+        }
+    }
     m2 = best;
     d.mesh = m2;
     // Загибы, которых до команды не было, — та же лестница лечилок, что у
@@ -6655,6 +6669,38 @@ mod tests {
                 assert_eq!(zc_core::fold_kinds(&d.mesh).0, 0, "{} {}", tool, args);
                 assert_eq!((zc_core::open_edge_count(&d.mesh), zc_core::non_manifold_edge_count(&d.mesh)), (0, 0));
             }
+        }
+    }
+    #[test]
+    fn a_sweep_after_two_copies_leaves_far_seams_alone() {
+        // final --seed 35 --first 7, шаг 2: хвост булевой заметания шёл по
+        // всему телу и сплющивал щепки на стыках копий у y≈32 (200 мм от
+        // инструмента) в 8 загибов; вклейка по рамке давала 26 открытых
+        // рёбер. Теперь куски хвоста вдали от инструмента откатываются
+        let path = format!("{}/tests/fixtures/bench_final.3mf", env!("CARGO_MANIFEST_DIR")).replace('\\', "/");
+        let mut d = Doc::empty(0);
+        import_3mf(&mut d, &Json::parse(&format!(r#"{{"path":"{}"}}"#, path)).unwrap()).unwrap();
+        for (tool, args) in [
+            ("transform_body", r#"{"move":[0.35,2.02,-4.68],"copies":1}"#),
+            ("transform_body", r#"{"move":[-3.48,4.91,3.61],"copies":1}"#),
+            ("sweep_profile", r#"{"profile":[[63.6539,250.1111,62.9658],[62.5495,250.419,63.2098],[62.9423,251.2845,63.8958],[64.0467,250.9766,63.6518]],"path":[[63.2981,250.6978,63.4308],[63.2981,257.9047,54.3373],[53.9144,260.5203,56.4102]],"operation":"join"}"#),
+        ] {
+            exec(&mut d, tool, &Json::parse(args).unwrap()).unwrap();
+            assert_eq!(zc_core::fold_kinds(&d.mesh).0, 0, "{tool}");
+            assert_eq!((zc_core::open_edge_count(&d.mesh), zc_core::non_manifold_edge_count(&d.mesh)), (0, 0), "{tool}");
+        }
+    }
+    #[test]
+    fn a_rotate_after_two_copies_welds_flat_slivers() {
+        // поворот на 30° тела из двух копий FINAL: щепки ложились плоско, и
+        // оставались 6 открытых рёбер (final --seed 60 --first 15)
+        let path = format!("{}/tests/fixtures/bench_final.3mf", env!("CARGO_MANIFEST_DIR")).replace('\\', "/");
+        let mut d = Doc::empty(0);
+        import_3mf(&mut d, &Json::parse(&format!(r#"{{"path":"{}"}}"#, path)).unwrap()).unwrap();
+        for args in [r#"{"move":[-0.68,-2.72,0.27],"copies":1}"#, r#"{"move":[1.64,-4.6,3.12],"copies":1}"#, r#"{"rotate":{"axis":[0,1,0],"angle":30}}"#] {
+            transform_body(&mut d, &Json::parse(args).unwrap()).unwrap();
+            assert_eq!(zc_core::fold_kinds(&d.mesh).0, 0, "{args}");
+            assert_eq!((zc_core::open_edge_count(&d.mesh), zc_core::non_manifold_edge_count(&d.mesh)), (0, 0), "{args}");
         }
     }
     #[test]
