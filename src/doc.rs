@@ -1061,7 +1061,15 @@ fn add_frustum(d: &mut Doc, a: &Json) -> Result<Json, String> {
     }
     let seg = seg_arg(a, "segments", 48.0, 256.0);
     let tris = frustum_tris(pa, pb, r1, r2, seg);
-    let r = apply_solid(d, tris, &op)?;
+    let mut r = apply_solid(d, tris.clone(), &op)?;
+    // торец конуса лёг почти вплотную на грань тела (ось наклонена на
+    // 0.0012 мм, final --seed 98 --first 9: 6 загибов в плоскости торца) —
+    // сдвиг на 0.001 мм, как у тел из профиля
+    if op != "new" {
+        if let Some(r2) = nudge_solid(d, &tris, &op) {
+            r = r2;
+        }
+    }
     let ax = crate::solids::normalize(sub(pb, pa));
     remember_revolve_surfs(d, pa, ax, &[[r1, 0.0], [r2, length(sub(pb, pa))]], seg);
     Ok(with_engine(r))
@@ -1094,8 +1102,14 @@ fn restore_snap(d: &mut Doc, s: Snap) {
 /// (`flush_caps`) переводит вершину через диагональ соседней грани, и
 /// треугольник выворачивается (полка --seed 30 --first 19, --seed 37
 /// --first 2: по 2 загиба); лестница снимает их первыми двумя свечами
-const HEALTH_GUARD: [&str; 8] = ["extrude_face", "cut_through", "cut_plane", "add_text", "shell_body", "move_edge", "mirror_body", "bevel_edges"];
-const FOLD_GUARD: [&str; 7] = ["extrude_face", "cut_through", "cut_plane", "add_text", "shell_body", "move_edge", "bevel_edges"];
+/// тела-инструменты (конус, вращение, заметание, отверстие, лофт) — с
+/// 21.12.2026: хвост булевой оставлял загибы молча (plate --seed 96
+/// --first 15, final --seed 98 --first 9); теперь лестница и, если не
+/// взяла, отказ
+const HEALTH_GUARD: [&str; 15] = ["extrude_face", "cut_through", "cut_plane", "add_text", "shell_body", "move_edge", "mirror_body", "bevel_edges",
+    "add_frustum", "add_revolve", "add_sweep", "add_hole", "loft_profiles", "revolve_profile", "sweep_profile"];
+const FOLD_GUARD: [&str; 14] = ["extrude_face", "cut_through", "cut_plane", "add_text", "shell_body", "move_edge", "bevel_edges",
+    "add_frustum", "add_revolve", "add_sweep", "add_hole", "loft_profiles", "revolve_profile", "sweep_profile"];
 
 /// Числа в ответе — заново после лечилки загибов (`retell` в `exec`):
 /// все ключи `summary` (треугольники, объём, рёбра, загибы) и
@@ -1674,6 +1688,16 @@ fn apply_body_transform(d: &mut Doc, tris: Option<Vec<usize>>, mats: &[crate::xf
     } else {
         None
     };
+    // та же лечилка без сокращения встречных копланарных граней — только
+    // когда обычная оставила тело порванным: у стенки бывает законный
+    // встречный треугольник в той же плоскости, и они уничтожали друг
+    // друга (поворот после среза, final --seed 103 --first 18: дыра 1.3 мм²)
+    let healed2 = if zc_core::open_edge_count(&m2) > 0 && healed.as_ref().map_or(true, |h| tears(h) > 0) {
+        let t0 = tears(&m2);
+        zc_core::heal_all_keep_coplanar(&m2).filter(|h| tears(h) <= t0).map(&finish)
+    } else {
+        None
+    };
     // третий хвост — сшивка Т-стыков: поворот на 180° округлил до сетки две
     // вершины булевой в 0.7 мкм друг от друга в одну точку, полоска между
     // ними схлопнулась, и осталось длинное ребро против трёх коротких на той
@@ -1681,6 +1705,11 @@ fn apply_body_transform(d: &mut Doc, tris: Option<Vec<usize>>, mats: &[crate::xf
     // heal_tj_loop зашивает (final --seed 13 --first 8)
     // — только когда два прежних хвоста оставили тело порванным (иначе он
     // выигрывал на загибах там, где всё и так цело, и стоил секунды)
+    // сама булева без чистки — тоже хвост: чистка после булевой бывает хуже
+    // самой булевой (перенос копией после конуса на FINAL, final --seed 94
+    // --first 14: булева чистая, после tidy_after_bool и fix_fold_pairs —
+    // 3 загиба, которых лестница не снимает)
+    let raw = if used_bool { Some(m2.clone()) } else { None };
     let mut best = finish(m2);
     if let Some(h) = healed {
         if score(&h) < score(&best) {
@@ -1708,6 +1737,53 @@ fn apply_body_transform(d: &mut Doc, tris: Option<Vec<usize>>, mats: &[crate::xf
             if score(&w) < score(&best) {
                 best = w;
             }
+        }
+    }
+    // пятый — игла у края дыры: булева оставила иглу длиной 8 мм и шириной
+    // в микрон, к которой с другой стороны Т-стыком сходятся три
+    // треугольника (перенос копией после переноса, final --seed 89 --first
+    // 11): Т-стыки делили саму иглу, и 4 открытых ребра оставались.
+    // Режется сосед иглы, игла уходит, и Т-стык зашивается (4 → 0)
+    if score(&best).0 > 0 && zc_core::open_edge_count(&best) > 0 {
+        if let Some(r) = zc_core::resolve_needles(&best) {
+            let r = zc_core::cleanup_mesh(&r).unwrap_or(r);
+            let r = zc_core::heal_tj_loop(&r, 42).unwrap_or(r);
+            if score(&r) < score(&best) {
+                best = r;
+            }
+        }
+    }
+    // шестой — гроздь игл у дыры долой: по ребру, где сходятся три
+    // поверхности, иглы шумом f32 считались гранями и затыкали Т-стыки
+    // (перенос копией FINAL, final --seed 103 --first 11: 3 открытых → 0)
+    if score(&best).0 > 0 && zc_core::open_edge_count(&best) > 0 {
+        if let Some(r) = zc_core::drop_hole_needles(&best) {
+            let r = zc_core::cleanup_mesh(&r).unwrap_or(r);
+            let r = zc_core::heal_tj_loop(&r, 42).unwrap_or(r);
+            if score(&r) < score(&best) {
+                best = r;
+            }
+        }
+    }
+    // лечилка без копланарного шага — тоже против итога всех хвостов и
+    // только если дыр у неё строго меньше: по загибам до лестницы её не
+    // судить (поворот тела из двух копий FINAL, final --seed 60 --first 15:
+    // у неё 76 загибов против 100 у хвостов, но лестница после неё
+    // оставляла 10, а после хвостов — ни одного)
+    if let Some(h) = healed2 {
+        if score(&h).0 < score(&best).0 {
+            best = h;
+        }
+    }
+    // голая булева — последней, против итога всех хвостов, и только
+    // безупречная (без дыр и загибов), когда хвосты такой не дали. С
+    // загибами она выигрывала на копии FINAL (2 загиба против 4 у чистки;
+    // тест a_rotate_after_a_copy_leaves_no_folds_on_final), лестница
+    // снимала загибы у обеих, но тело из голой булевой следующий поворот на
+    // 90° рвал (21 дыра, после лечилок 1 открытое + 2 немногообразных)
+    if let Some(r) = raw {
+        if score(&r) == (0, 0) && score(&best) != (0, 0) {
+            best = r;
         }
     }
     m2 = best;
@@ -6667,7 +6743,7 @@ mod tests {
             for (tool, args) in chain {
                 exec(&mut d, tool, &Json::parse(args).unwrap()).unwrap();
                 assert_eq!(zc_core::fold_kinds(&d.mesh).0, 0, "{} {}", tool, args);
-                assert_eq!((zc_core::open_edge_count(&d.mesh), zc_core::non_manifold_edge_count(&d.mesh)), (0, 0));
+                assert_eq!((zc_core::open_edge_count(&d.mesh), zc_core::non_manifold_edge_count(&d.mesh)), (0, 0), "{} {}", tool, args);
             }
         }
     }
@@ -6691,6 +6767,53 @@ mod tests {
         }
     }
     #[test]
+    fn a_sweep_after_two_copies_keeps_the_clean_boolean() {
+        // final --seed 35 --first 7 после правки переноса: заметание на другой
+        // грани; булева чистая, хвост — 23 загиба, откат кусков — 6, и
+        // заметание откатывалось с отказом. Теперь берётся сама булева
+        let path = format!("{}/tests/fixtures/bench_final.3mf", env!("CARGO_MANIFEST_DIR")).replace('\\', "/");
+        let mut d = Doc::empty(0);
+        import_3mf(&mut d, &Json::parse(&format!(r#"{{"path":"{}"}}"#, path)).unwrap()).unwrap();
+        for (tool, args) in [
+            ("transform_body", r#"{"move":[0.35,2.02,-4.68],"copies":1}"#),
+            ("transform_body", r#"{"move":[-3.48,4.91,3.61],"copies":1}"#),
+            ("sweep_profile", r#"{"profile":[[68.1667,245.4766,60.9299],[67.0874,245.5232,61.3846],[66.6303,245.4132,60.3109],[67.7096,245.3666,59.8562]],"path":[[67.3985,245.4449,60.6204],[67.3985,233.9023,61.8036],[58.2277,234.2984,65.6677]],"operation":"join"}"#),
+        ] {
+            exec(&mut d, tool, &Json::parse(args).unwrap()).unwrap();
+            assert_eq!(zc_core::fold_kinds(&d.mesh).0, 0, "{tool}");
+            assert_eq!((zc_core::open_edge_count(&d.mesh), zc_core::non_manifold_edge_count(&d.mesh)), (0, 0), "{tool}");
+        }
+    }
+    #[test]
+    fn a_copy_by_a_three_face_edge_drops_the_needles() {
+        // перенос копией FINAL (final --seed 103 --first 11): по ребру
+        // x = 6.49, y = 45 сходятся три поверхности, иглы шумом f32 считались
+        // гранями и затыкали Т-стыки — 3 открытых ребра
+        let path = format!("{}/tests/fixtures/bench_final.3mf", env!("CARGO_MANIFEST_DIR")).replace('\\', "/");
+        let mut d = Doc::empty(0);
+        import_3mf(&mut d, &Json::parse(&format!(r#"{{"path":"{}"}}"#, path)).unwrap()).unwrap();
+        exec(&mut d, "transform_body", &Json::parse(r#"{"move":[3.51,4.98,-3.63],"copies":1}"#).unwrap()).unwrap();
+        assert_eq!(zc_core::fold_kinds(&d.mesh).0, 0);
+        assert_eq!((zc_core::open_edge_count(&d.mesh), zc_core::non_manifold_edge_count(&d.mesh)), (0, 0));
+    }
+    #[test]
+    fn a_rotate_after_a_cut_keeps_the_coplanar_wall() {
+        // срез и поворот FINAL на 30° (final --seed 103 --first 18): лечилка
+        // уничтожала стенку с законным встречным треугольником в той же
+        // плоскости — дыра 1.3 мм², 4 открытых ребра
+        let path = format!("{}/tests/fixtures/bench_final.3mf", env!("CARGO_MANIFEST_DIR")).replace('\\', "/");
+        let mut d = Doc::empty(0);
+        import_3mf(&mut d, &Json::parse(&format!(r#"{{"path":"{}"}}"#, path)).unwrap()).unwrap();
+        for (tool, args) in [
+            ("cut_plane", r#"{"point":[100.4872,30.8435,40.2671],"normal":[-1,0,0]}"#),
+            ("transform_body", r#"{"rotate":{"axis":[0,0,1],"angle":30}}"#),
+        ] {
+            exec(&mut d, tool, &Json::parse(args).unwrap()).unwrap();
+            assert_eq!(zc_core::fold_kinds(&d.mesh).0, 0, "{tool}");
+            assert_eq!((zc_core::open_edge_count(&d.mesh), zc_core::non_manifold_edge_count(&d.mesh)), (0, 0), "{tool}");
+        }
+    }
+    #[test]
     fn a_rotate_after_two_copies_welds_flat_slivers() {
         // поворот на 30° тела из двух копий FINAL: щепки ложились плоско, и
         // оставались 6 открытых рёбер (final --seed 60 --first 15)
@@ -6701,6 +6824,57 @@ mod tests {
             transform_body(&mut d, &Json::parse(args).unwrap()).unwrap();
             assert_eq!(zc_core::fold_kinds(&d.mesh).0, 0, "{args}");
             assert_eq!((zc_core::open_edge_count(&d.mesh), zc_core::non_manifold_edge_count(&d.mesh)), (0, 0), "{args}");
+        }
+    }
+    #[test]
+    fn a_copy_after_a_move_cuts_the_needle_by_the_hole() {
+        // перенос копией после переноса FINAL: игла у Т-стыка оставляла
+        // 4 открытых ребра (final --seed 89 --first 11)
+        let path = format!("{}/tests/fixtures/bench_final.3mf", env!("CARGO_MANIFEST_DIR")).replace('\\', "/");
+        let mut d = Doc::empty(0);
+        import_3mf(&mut d, &Json::parse(&format!(r#"{{"path":"{}"}}"#, path)).unwrap()).unwrap();
+        for args in [r#"{"move":[3.55,-0.63,2.23]}"#, r#"{"move":[2.56,-2.24,-4.29],"copies":1}"#] {
+            transform_body(&mut d, &Json::parse(args).unwrap()).unwrap();
+            assert_eq!(zc_core::fold_kinds(&d.mesh).0, 0, "{args}");
+            assert_eq!((zc_core::open_edge_count(&d.mesh), zc_core::non_manifold_edge_count(&d.mesh)), (0, 0), "{args}");
+        }
+    }
+    #[test]
+    fn a_copy_beside_a_frustum_keeps_the_clean_boolean() {
+        // перенос копией FINAL с конусом: булева чистая, а чистка после неё
+        // давала 3 загиба (final --seed 94 --first 14)
+        let path = format!("{}/tests/fixtures/bench_final.3mf", env!("CARGO_MANIFEST_DIR")).replace('\\', "/");
+        let mut d = Doc::empty(0);
+        import_3mf(&mut d, &Json::parse(&format!(r#"{{"path":"{}"}}"#, path)).unwrap()).unwrap();
+        add_frustum(&mut d, &Json::parse(r#"{"from":[-2.5,211.0718,30.3393],"to":[6.5,211.0718,30.3393],"r1":2.9,"r2":1.2,"segments":24,"operation":"add"}"#).unwrap()).unwrap();
+        transform_body(&mut d, &Json::parse(r#"{"move":[0.22,4.28,-4.66],"copies":1}"#).unwrap()).unwrap();
+        assert_eq!(zc_core::fold_kinds(&d.mesh).0, 0);
+        assert_eq!((zc_core::open_edge_count(&d.mesh), zc_core::non_manifold_edge_count(&d.mesh)), (0, 0));
+    }
+    #[test]
+    fn a_sweep_on_the_plate_keeps_the_clean_boolean() {
+        // заметание на plate: булева чистая, хвост давал 1 загиб
+        // (plate --seed 96 --first 15)
+        let path = format!("{}/tests/fixtures/bench_plate.3mf", env!("CARGO_MANIFEST_DIR")).replace('\\', "/");
+        let mut d = Doc::empty(0);
+        import_3mf(&mut d, &Json::parse(&format!(r#"{{"path":"{}"}}"#, path)).unwrap()).unwrap();
+        for (cmd, args) in [("extrude_face", r#"{"point":[2.0,167.1539,0.6666],"normal":[-1.0,0.0,0.0],"distance":-2.82}"#), ("sweep_profile", r#"{"profile":[[3.6508,150.0908,0.2114],[2.228,150.0908,0.2114],[2.228,150.0908,-1.2114],[3.6508,150.0908,-1.2114]],"path":[[2.9394,150.0908,-0.5],[2.9394,141.5198,-0.5],[-0.1644,141.5198,-0.5]],"operation":"cut"}"#), ("sweep_profile", r#"{"profile":[[13.9876,43.1753,-0.0424],[11.7028,43.1753,-0.0424],[11.7028,43.1753,2.2424],[13.9876,43.1753,2.2424]],"path":[[12.8452,43.1753,1.1],[12.8452,49.7101,1.1],[4.1695,49.7101,1.1]],"operation":"join"}"#)] {
+            exec(&mut d, cmd, &Json::parse(args).unwrap()).unwrap();
+            assert_eq!(zc_core::fold_kinds(&d.mesh).0, 0, "{cmd}");
+            assert_eq!((zc_core::open_edge_count(&d.mesh), zc_core::non_manifold_edge_count(&d.mesh)), (0, 0), "{cmd}");
+        }
+    }
+    #[test]
+    fn a_frustum_cap_on_a_wall_is_nudged() {
+        // торец конуса почти вплотную на грани FINAL: 6 загибов у булевой,
+        // 20 у хвоста (final --seed 98 --first 9)
+        let path = format!("{}/tests/fixtures/bench_final.3mf", env!("CARGO_MANIFEST_DIR")).replace('\\', "/");
+        let mut d = Doc::empty(0);
+        import_3mf(&mut d, &Json::parse(&format!(r#"{{"path":"{}"}}"#, path)).unwrap()).unwrap();
+        for (cmd, args) in [("bevel_edges", r#"{"points":[[109.1,91.869,8.1785]],"size":1.36,"segments":4}"#), ("add_frustum", r#"{"from":[77.2187,120.5009,0.6533],"to":[72.0227,117.5009,0.6545],"r1":3.5,"r2":4.1,"segments":24,"operation":"cut"}"#)] {
+            exec(&mut d, cmd, &Json::parse(args).unwrap()).unwrap();
+            assert_eq!(zc_core::fold_kinds(&d.mesh).0, 0, "{cmd}");
+            assert_eq!((zc_core::open_edge_count(&d.mesh), zc_core::non_manifold_edge_count(&d.mesh)), (0, 0), "{cmd}");
         }
     }
     #[test]

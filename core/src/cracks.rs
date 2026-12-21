@@ -510,6 +510,23 @@ pub fn heal_all(before: &[f32]) -> Option<Vec<f32>> {
     cur
 }
 
+/// `heal_all` без `heal_coplanar_overlaps`. Встречные грани в одной
+/// плоскости бывают не стенкой, легшей в материал, а законной частью
+/// замкнутого тела: поворот FINAL на 30° после среза (final --seed 103
+/// --first 18) — у стенки встречный треугольник в той же плоскости до
+/// микрона, они взаимно уничтожались, и оставалась дыра 1.3 мм²
+/// (12 открытых → 25, после Т-стыков 4 и одно немногообразное). Без этого
+/// шага Т-стыки закрывают все 12
+pub fn heal_all_keep_coplanar(before: &[f32]) -> Option<Vec<f32>> {
+    let mut cur: Option<Vec<f32>> = None;
+    step(&mut cur, before, |p| weld_vertices(p, 0.0015));
+    step(&mut cur, before, cleanup_mesh);
+    step(&mut cur, before, |p| heal_tj_loop(p, 250));
+    step(&mut cur, before, heal_cracks);
+    step(&mut cur, before, remove_inverted_shells);
+    cur
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

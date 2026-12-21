@@ -4132,6 +4132,20 @@ function applyBodyTransform(tris, mats, keep){
     }
     setMeshFromArray(m2);
   }
+  // та же лечилка без сокращения встречных копланарных граней — только когда
+  // обычная оставила тело порванным: у стенки бывает законный встречный
+  // треугольник в той же плоскости (final --seed 103 --first 18; бит в бит
+  // с doc.rs)
+  let healed2 = null, hs2 = null;
+  if(openEdgeCount() > 0 && (!healed || hs[0] > 0) && geomRustOn()){
+    const t0 = openEdgeCount() + nonManifoldEdgeCount();
+    const h = geomCoreRun('zc_heal_all_keep_coplanar', m2);
+    if(h){
+      setMeshFromArray(h);
+      if(openEdgeCount() + nonManifoldEdgeCount() <= t0){ healed2 = finishTail(); hs2 = score(); }
+    }
+    setMeshFromArray(m2);
+  }
   // третий хвост — сшивка Т-стыков: поворот на 180° свёл округлением две
   // вершины булевой в 0.7 мкм друг от друга в одну точку, и осталось
   // длинное ребро против трёх коротких на той же прямой (final --seed 13
@@ -4160,6 +4174,42 @@ function applyBodyTransform(tris, mats, keep){
     cleanupMesh();
     const ts = score();
     if(less(ts, bs)){ best = mesh.geometry.attributes.position.array.slice(); bs = ts; }
+  }
+  // пятый — игла у края дыры: режется сосед иглы, игла уходит, и Т-стык
+  // зашивается (final --seed 89 --first 11; бит в бит с doc.rs)
+  setMeshFromArray(best.slice());
+  if(bs[0] > 0 && openEdgeCount() > 0 && geomRustOn()){
+    const r = geomCoreRun('zc_resolve_needles', mesh.geometry.attributes.position.array);
+    if(r){
+      setMeshFromArray(r); cleanupMesh(); healTJLoop(42);
+      const ts = score();
+      if(less(ts, bs)){ best = mesh.geometry.attributes.position.array.slice(); bs = ts; }
+    }
+  }
+  // шестой — гроздь игл у дыры долой: иглы шумом f32 считались гранями и
+  // затыкали Т-стыки (final --seed 103 --first 11; бит в бит с doc.rs)
+  setMeshFromArray(best.slice());
+  if(bs[0] > 0 && openEdgeCount() > 0 && geomRustOn()){
+    const r = geomCoreRun('zc_drop_hole_needles', mesh.geometry.attributes.position.array);
+    if(r){
+      setMeshFromArray(r); cleanupMesh(); healTJLoop(42);
+      const ts = score();
+      if(less(ts, bs)){ best = mesh.geometry.attributes.position.array.slice(); bs = ts; }
+    }
+  }
+  // лечилка без копланарного шага — против итога всех хвостов и только если
+  // дыр у неё строго меньше: по загибам до лестницы её не судить
+  // (final --seed 60 --first 15; бит в бит с doc.rs)
+  if(healed2 && hs2[0] < bs[0]){ best = healed2; bs = hs2; }
+  // сама булева без чистки — последней, против итога всех хвостов: чистка
+  // бывает хуже булевой (final --seed 94 --first 14: 0 загибов против 3),
+  // но раньше Т-стыков она отнимала у них дыру; и только безупречная, без
+  // дыр и загибов: с загибами тело из неё рвал следующий поворот (бит в бит
+  // с doc.rs)
+  if(usedBool && (bs[0] > 0 || bs[1] > 0)){
+    setMeshFromArray(m2.slice());
+    const rs = score();
+    if(rs[0] === 0 && rs[1] === 0){ best = m2.slice(); bs = rs; }
   }
   setMeshFromArray(best);
   profMark('tails');
@@ -19858,7 +19908,11 @@ const ZC_COMMANDS = {
       if(!(r1 >= 0) || !(r2 >= 0) || r1 + r2 < 0.1) throw new Error('radii must be ≥ 0 mm, not both zero');
       if(A.distanceTo(B) < 0.1) throw new Error('from and to must be at least 0.1 mm apart');
       const seg = Math.max(3, Math.min(256, Math.round(+a.segments || 48)));
-      const r = await zcApplySolidAsync(frustumTris(A, B, r1, r2, seg), op); // тот же построитель, что G,U
+      const tris = frustumTris(A, B, r1, r2, seg);   // тот же построитель, что G,U
+      let r = await zcApplySolidAsync(tris, op);
+      // торец лёг почти вплотную на грань тела — сдвиг на 0.001 мм, как у
+      // тел из профиля (final --seed 98 --first 9; бит в бит с doc.rs)
+      if(op !== 'new') r = await nudgeSolid(tris, op, r);
       rememberRevolveSurfs(A, new THREE.Vector3().subVectors(B, A).normalize(), [[r1, 0], [r2, A.distanceTo(B)]], seg);
       return r;
     }
@@ -20361,8 +20415,12 @@ function zcToolList(){
 // вылечил. Бит в бит с HEALTH_GUARD и FOLD_GUARD в doc.rs
 // bevel_edges — с 19.12.2026: прижатие торца вогнутой добавки выворачивает
 // треугольник соседней грани (полка --seed 30 --first 19, --seed 37 --first 2)
-const HEALTH_GUARD = ['extrude_face', 'cut_through', 'cut_plane', 'add_text', 'shell_body', 'move_edge', 'mirror_body', 'bevel_edges'];
-const FOLD_GUARD = ['extrude_face', 'cut_through', 'cut_plane', 'add_text', 'shell_body', 'move_edge', 'bevel_edges'];
+// тела-инструменты (конус, вращение, заметание, отверстие, лофт) — с
+// 21.12.2026: хвост булевой оставлял загибы молча (plate --seed 96 --first
+// 15, final --seed 98 --first 9); теперь лестница и, если не взяла, отказ
+const SOLID_TOOLS = ['add_frustum', 'add_revolve', 'add_sweep', 'add_hole', 'loft_profiles', 'revolve_profile', 'sweep_profile'];
+const HEALTH_GUARD = ['extrude_face', 'cut_through', 'cut_plane', 'add_text', 'shell_body', 'move_edge', 'mirror_body', 'bevel_edges', ...SOLID_TOOLS];
+const FOLD_GUARD = ['extrude_face', 'cut_through', 'cut_plane', 'add_text', 'shell_body', 'move_edge', 'bevel_edges', ...SOLID_TOOLS];
 // pattern {count, axis_point, axis, angle}: команда строит тело один раз,
 // а режет/добавляет его count раз по кругу — одной операцией и одним шагом
 // отмены (плавники по стенке, отверстия по фланцу)

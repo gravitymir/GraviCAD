@@ -65,6 +65,104 @@ fn emit(out: &mut Vec<f32>, p: V3) {
 /// `resolveDegenerate(arr)`: вырожденный треугольник (a b c), c на ребре
 /// a–b, и сосед (b a d) — режем соседа в c. `None` — ничего не поправлено.
 pub fn resolve_degenerate(arr: &[f32]) -> Option<Vec<f32>> {
+    resolve_flat(arr, false)
+}
+
+/// То же, что `resolve_degenerate`, и ещё иглы у краёв дыр: треугольник с
+/// открытым ребром и высотой над длинной стороной меньше 0.0001 мм. После
+/// булевой бывает игла длиной 8 мм и шириной в микрон, к которой с другой
+/// стороны Т-стыком сходятся три треугольника (перенос копией FINAL, final
+/// --seed 89 --first 11): Т-стыки делят саму иглу на плоские куски, чистка
+/// их выбрасывает, и 4 открытых ребра остаются. Режется сосед иглы, игла
+/// уходит, остаётся обычный Т-стык. Только у дыр: все иглы сетки резали
+/// друг друга лавиной (на том же теле — 1940 разрезок без конца)
+pub fn resolve_needles(arr: &[f32]) -> Option<Vec<f32>> {
+    resolve_flat(arr, true)
+}
+
+/// Гроздь игл у дыры — долой: игла (высота над длинной стороной меньше
+/// 0.0001 мм) с открытым ребром и все иглы, связанные с ней общими рёбрами.
+/// Дальше остаётся обычный Т-стык, его зашивает `heal_tj_loop`. Перенос
+/// копией FINAL (final --seed 103 --first 11): по ребру x = 6.49, y = 45
+/// сходятся три поверхности, и три иглы шумом f32 (площадь ~1e-5, а не
+/// меньше 1e-6) считались гранями и затыкали Т-стыки — оставалась дыра-
+/// треугольник нулевой площади, 3 открытых ребра; `resolve_needles` её не
+/// брал (режет соседа, а соседи тут — такие же иглы). `None` — игл у дыр нет
+pub fn drop_hole_needles(arr: &[f32]) -> Option<Vec<f32>> {
+    let n = arr.len() / 9;
+    let pt = |t: usize, j: usize| -> [f64; 3] { let o = t * 9 + j * 3; [arr[o] as f64, arr[o + 1] as f64, arr[o + 2] as f64] };
+    let mut id: FxMap<(i64, i64, i64), u32> = FxMap::default();
+    let mut vid = vec![[0u32; 3]; n];
+    for t in 0..n {
+        for j in 0..3 {
+            let p = pt(t, j);
+            let nx = id.len() as u32;
+            vid[t][j] = *id.entry(key_of(p[0], p[1], p[2])).or_insert(nx);
+        }
+    }
+    let crs = |t: usize| -> f64 {
+        let (a, b, c) = (pt(t, 0), pt(t, 1), pt(t, 2));
+        let (u, v) = ([b[0] - a[0], b[1] - a[1], b[2] - a[2]], [c[0] - a[0], c[1] - a[1], c[2] - a[2]]);
+        js_hypot3(u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0])
+    };
+    let longest = |t: usize| -> f64 {
+        let d = |a: [f64; 3], b: [f64; 3]| js_hypot3(a[0] - b[0], a[1] - b[1], a[2] - b[2]);
+        let (a, b, c) = (pt(t, 0), pt(t, 1), pt(t, 2));
+        d(a, b).max(d(b, c)).max(d(c, a))
+    };
+    let ek = |x: u32, y: u32| if x < y { (x as u64) << 32 | y as u64 } else { (y as u64) << 32 | x as u64 };
+    // рёбра: счёт по невырожденным (как open_edge_count) и треугольники на них
+    let mut cnt: FxMap<u64, u32> = FxMap::default();
+    let mut on: FxMap<u64, Vec<u32>> = FxMap::default();
+    let cr: Vec<f64> = (0..n).map(crs).collect();
+    for t in 0..n {
+        for e in 0..3 {
+            let (x, y) = (vid[t][e], vid[t][(e + 1) % 3]);
+            if x == y {
+                continue;
+            }
+            if cr[t] >= 1e-6 {
+                *cnt.entry(ek(x, y)).or_insert(0) += 1;
+            }
+            on.entry(ek(x, y)).or_default().push(t as u32);
+        }
+    }
+    let needle = |t: usize| cr[t] < longest(t) * 1e-4;
+    let mut gone = vec![false; n];
+    let mut stack: Vec<usize> = Vec::new();
+    for t in 0..n {
+        if needle(t) && (0..3).any(|e| { let (x, y) = (vid[t][e], vid[t][(e + 1) % 3]); x != y && cnt.get(&ek(x, y)) == Some(&1) }) {
+            gone[t] = true;
+            stack.push(t);
+        }
+    }
+    if stack.is_empty() {
+        return None;
+    }
+    while let Some(t) = stack.pop() {
+        for e in 0..3 {
+            let (x, y) = (vid[t][e], vid[t][(e + 1) % 3]);
+            if let Some(ts) = on.get(&ek(x, y)) {
+                for &s in ts {
+                    let s = s as usize;
+                    if !gone[s] && needle(s) {
+                        gone[s] = true;
+                        stack.push(s);
+                    }
+                }
+            }
+        }
+    }
+    let mut out = Vec::with_capacity(arr.len());
+    for t in 0..n {
+        if !gone[t] {
+            out.extend_from_slice(&arr[t * 9..t * 9 + 9]);
+        }
+    }
+    Some(out)
+}
+
+fn resolve_flat(arr: &[f32], needles: bool) -> Option<Vec<f32>> {
     let mut ks = Keys::new();
     let mut tris: Vec<[usize; 3]> = Vec::new();
     for o in (0..arr.len() / 9 * 9).step_by(9) {
@@ -102,8 +200,26 @@ pub fn resolve_degenerate(arr: &[f32]) -> Option<Vec<f32>> {
         }
     }
     let mut queue: Vec<usize> = Vec::new();
+    // иглы у дыр: ребро на одном живом треугольнике
+    let mut ecnt: FxMap<(usize, usize), u32> = FxMap::default();
+    if needles {
+        for i in 0..tris.len() {
+            if alive[i] {
+                let t = tris[i];
+                for e in 0..3 {
+                    let (x, y) = (t[e], t[(e + 1) % 3]);
+                    *ecnt.entry((x.min(y), x.max(y))).or_insert(0) += 1;
+                }
+            }
+        }
+    }
+    let needle = |t: &[usize; 3]| {
+        needles
+            && (0..3).any(|e| { let (x, y) = (t[e], t[(e + 1) % 3]); ecnt.get(&(x.min(y), x.max(y))) == Some(&1) })
+            && cross(t) < len(t[0], t[1]).max(len(t[1], t[2])).max(len(t[2], t[0])) * 1e-4
+    };
     for i in 0..tris.len() {
-        if alive[i] && cross(&tris[i]) < 1e-6 {
+        if alive[i] && (cross(&tris[i]) < 1e-6 || needle(&tris[i])) {
             queue.push(i);
         }
     }
@@ -120,7 +236,7 @@ pub fn resolve_degenerate(arr: &[f32]) -> Option<Vec<f32>> {
             continue;
         }
         let t = tris[i];
-        if cross(&t) >= 1e-6 {
+        if cross(&t) >= 1e-6 && !needle(&t) {
             continue;
         }
         let (mut li, mut lm) = (0usize, -1.0f64);
@@ -886,6 +1002,14 @@ pub fn solid_bool_finish_local(out: &[f32], body: &[f32], lo: V3, hi: V3, lock: 
     if ff == 0 || ff <= fold_kinds(body).0 {
         return Ok(full);
     }
+    // Хвост дал загибы, а сама булева безупречна (без загибов и дыр) — она
+    // и есть ответ, раньше вклейки и отката кусков: заметание после двух
+    // копий FINAL (final --seed 35 --first 7, тело после правки переноса
+    // 21.12.2026): у булевой 0, у хвоста 23, откат кусков давал 6 и
+    // выигрывал как «меньше 23» — заметание откатывалось с отказом
+    if fold_kinds(out).0 == 0 && open_edge_count(out) == 0 && non_manifold_edge_count(out) == 0 {
+        return Ok(out.to_vec());
+    }
     let m = LOCAL_MARGIN;
     let (blo, bhi) = ([lo[0] - m, lo[1] - m, lo[2] - m], [hi[0] + m, hi[1] + m, hi[2] + m]);
     let near = |t: &[f32]| -> bool {
@@ -935,6 +1059,17 @@ pub fn solid_bool_finish_local(out: &[f32], body: &[f32], lo: V3, hi: V3, lock: 
         if fold_kinds(&r).0 < ff && open_edge_count(&r) == 0 && non_manifold_edge_count(&r) == 0 && (volume(&r) - vo).abs() <= tol_r {
             return Ok(r);
         }
+    }
+    // Ни вклейка, ни откат кусков не помогли, а загиб у самого инструмента:
+    // хвост бывает хуже самой булевой. Заметание на plate (plate --seed 96
+    // --first 15): булева без загибов, после хвоста — 1; конус вырезом у
+    // фаски FINAL (final --seed 98 --first 9): у булевой 6, у хвоста 20.
+    // Тогда — сама булева, если в ней загибов меньше, а дыр не больше
+    if fold_kinds(out).0 < ff
+        && open_edge_count(out) <= open_edge_count(&full)
+        && non_manifold_edge_count(out) <= non_manifold_edge_count(&full)
+    {
+        return Ok(out.to_vec());
     }
     Ok(full)
 }

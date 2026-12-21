@@ -28,7 +28,7 @@
 //! выбранный движок с запасным `mesh_boolean` (manifold_bool.rs).
 
 mod afterbool;
-pub use afterbool::{bevel_finish, drop_needle_fins, flip_folds, fold_gap, fold_kinds, fold_tris, fold_window, folded_edge_count, repair_fold_pairs, resolve_degenerate, solid_bool_finish, solid_bool_finish_local, tidy_after_bool, LOCAL_MARGIN};
+pub use afterbool::{bevel_finish, drop_needle_fins, flip_folds, fold_gap, fold_kinds, fold_tris, fold_window, folded_edge_count, repair_fold_pairs, resolve_degenerate, resolve_needles, drop_hole_needles, solid_bool_finish, solid_bool_finish_local, tidy_after_bool, LOCAL_MARGIN};
 mod boolean;
 pub mod jsmath;
 pub mod jspow;
@@ -42,7 +42,7 @@ pub use earcut::triangulate_shape;
 pub use chord::{split_chords, split_mesh_by_chord};
 mod collinear;
 mod cracks;
-pub use cracks::{non_manifold_edge_count, boundary_loops, close_sliver_holes, drop_flap_slivers, heal_all, heal_cracks, open_edge_count, remove_inverted_shells, weld_open_vertices};
+pub use cracks::{non_manifold_edge_count, boundary_loops, close_sliver_holes, drop_flap_slivers, heal_all, heal_all_keep_coplanar, heal_cracks, open_edge_count, remove_inverted_shells, weld_open_vertices};
 pub use collinear::{collapse_collinear_vertices, collapse_fold_ridges, refan_sliver_strips, weld_fold_vertices, weld_vertices, Protect};
 mod coplanar;
 pub use coplanar::heal_coplanar_overlaps;
@@ -1208,8 +1208,23 @@ mod ffi {
     }
 
     #[unsafe(no_mangle)]
+    pub extern "C" fn zc_resolve_needles() -> usize {
+        put(IN.with(|b| super::resolve_needles(&b.borrow())))
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn zc_drop_hole_needles() -> usize {
+        put(IN.with(|b| super::drop_hole_needles(&b.borrow())))
+    }
+
+    #[unsafe(no_mangle)]
     pub extern "C" fn zc_heal_all() -> usize {
         put(IN.with(|b| super::heal_all(&b.borrow())))
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn zc_heal_all_keep_coplanar() -> usize {
+        put(IN.with(|b| super::heal_all_keep_coplanar(&b.borrow())))
     }
 
     #[unsafe(no_mangle)]
