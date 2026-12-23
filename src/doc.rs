@@ -987,29 +987,33 @@ fn seg_arg(a: &Json, k: &str, dflt: f64, hi: f64) -> usize {
     3f64.max(hi.min(js_round(s0))) as usize
 }
 
-/// rememberSurf: запись круглой поверхности в surfs (без дублей — повтор
-/// истории строит те же тела)
-fn remember_surf(d: &mut Doc, s: Json) {
+/// sameSurf: o — та же круглая поверхность, что s (тот же вид, радиус,
+/// центр и ось, участок вдоль оси)
+fn same_surf(o: &Json, s: &Json) -> bool {
     let near = |a: Option<&Json>, b: Option<&Json>| -> bool {
         let (p, q) = (v3_nan(a), v3_nan(b));
         (p[0] - q[0]).abs() + (p[1] - q[1]).abs() + (p[2] - q[2]).abs() < 1e-4
     };
     let close = |a: Option<&Json>, b: Option<&Json>| (num(a) - num(b)).abs() < 1e-6;
+    let k = s.get("k").and_then(Json::as_str).unwrap_or("");
+    let round = k == "cyl" || k == "cone";
+    o.get("k").and_then(Json::as_str) == Some(k)
+        && close(o.get("r"), s.get("r"))
+        && near(o.get("c"), s.get("c"))
+        && (s.get("e").is_none() || near(o.get("e"), s.get("e")))
+        && (!round || (close(o.get("t0"), s.get("t0")) && close(o.get("t1"), s.get("t1"))))
+        && (k != "cone" || close(o.get("r2"), s.get("r2")))
+        && (k != "tor" || (close(o.get("R"), s.get("R")) && close(o.get("h"), s.get("h"))))
+}
+
+/// rememberSurf: запись круглой поверхности в surfs (без дублей — повтор
+/// истории строит те же тела)
+fn remember_surf(d: &mut Doc, s: Json) {
     let mut list = match d.get("surfs") {
         Some(Json::Arr(l)) => l.clone(),
         _ => Vec::new(),
     };
-    let k = s.get("k").and_then(Json::as_str).unwrap_or("").to_string();
-    let round = k == "cyl" || k == "cone";
-    let dup = list.iter().any(|o| {
-        o.get("k").and_then(Json::as_str) == Some(k.as_str())
-            && close(o.get("r"), s.get("r"))
-            && near(o.get("c"), s.get("c"))
-            && (s.get("e").is_none() || near(o.get("e"), s.get("e")))
-            && (!round || (close(o.get("t0"), s.get("t0")) && close(o.get("t1"), s.get("t1"))))
-            && (k != "cone" || close(o.get("r2"), s.get("r2")))
-            && (k != "tor" || (close(o.get("R"), s.get("R")) && close(o.get("h"), s.get("h"))))
-    });
+    let dup = list.iter().any(|o| same_surf(o, &s));
     if !dup {
         list.push(s);
         d.set("surfs", Json::Arr(list));
@@ -1106,9 +1110,12 @@ fn restore_snap(d: &mut Doc, s: Snap) {
 /// 21.12.2026: хвост булевой оставлял загибы молча (plate --seed 96
 /// --first 15, final --seed 98 --first 9); теперь лестница и, если не
 /// взяла, отказ
-const HEALTH_GUARD: [&str; 15] = ["extrude_face", "cut_through", "cut_plane", "add_text", "shell_body", "move_edge", "mirror_body", "bevel_edges",
+/// `bevel_outline` — с 22.12.2026: фаска дна цилиндра с отверстием в
+/// стенке поднимает низ веера отверстия, 3 загиба молча (cylinder --seed
+/// 154 --first 10); лестница их снимает
+const HEALTH_GUARD: [&str; 16] = ["extrude_face", "cut_through", "cut_plane", "add_text", "shell_body", "move_edge", "mirror_body", "bevel_edges", "bevel_outline",
     "add_frustum", "add_revolve", "add_sweep", "add_hole", "loft_profiles", "revolve_profile", "sweep_profile"];
-const FOLD_GUARD: [&str; 14] = ["extrude_face", "cut_through", "cut_plane", "add_text", "shell_body", "move_edge", "bevel_edges",
+const FOLD_GUARD: [&str; 15] = ["extrude_face", "cut_through", "cut_plane", "add_text", "shell_body", "move_edge", "bevel_edges", "bevel_outline",
     "add_frustum", "add_revolve", "add_sweep", "add_hole", "loft_profiles", "revolve_profile", "sweep_profile"];
 
 /// Числа в ответе — заново после лечилки загибов (`retell` в `exec`):
@@ -1891,7 +1898,16 @@ fn move_paints_surfs(d: &Doc, pos: &[f32], body: &[usize], in_body: &[bool], mat
                     out.push(t);
                 }
             }
-            Some(Json::Arr(out))
+            // без дублей: в старом проекте (снимок base без surfs) повтор
+            // истории оставляет поверхности конца истории, и тело, сдвинутое
+            // заново, ложится своей поверхностью на прежнюю сдвинутую
+            let mut uniq: Vec<Json> = Vec::new();
+            for t in out {
+                if !uniq.iter().any(|o| same_surf(o, &t)) {
+                    uniq.push(t);
+                }
+            }
+            Some(Json::Arr(uniq))
         }
         _ => None,
     };
@@ -7042,5 +7058,57 @@ mod tests {
         edit_step(&mut d, &Json::parse(r#"{"index":1,"args":{"filament":2}}"#).unwrap()).unwrap();
         assert_eq!(zc_core::fold_kinds(&d.mesh), (0, 0));
         assert_eq!((zc_core::open_edge_count(&d.mesh), zc_core::non_manifold_edge_count(&d.mesh)), (0, 0));
+    }
+    #[test]
+    fn a_bottom_bevel_past_a_wall_hole_runs_the_ladder() {
+        // cylinder --seed 154 --first 10: фаска дна поднимает низ веера
+        // отверстия в стенке — 3 загиба; bevel_outline не было в FOLD_GUARD,
+        // и они уходили молча. Теперь лестница exec их снимает
+        let j = |s: &str| Json::parse(s).unwrap();
+        let mut d = Doc::empty(0);
+        exec(&mut d, "new_shape", &j(r#"{"shape":"cylinder","size":40}"#)).unwrap();
+        exec(&mut d, "add_hole", &j(r#"{"point":[4.1409,32.1843,16.3751],"normal":[-0.7518,0.6593,0.0],"diameter":2.1,"depth":1.1}"#)).unwrap();
+        exec(&mut d, "bevel_outline", &j(r#"{"point":[15.1846,11.5361,0.0],"normal":[0.0,0.0,-1.0],"size":0.99,"segments":2}"#)).unwrap();
+        assert_eq!(zc_core::fold_kinds(&d.mesh).0, 0);
+        assert_eq!((zc_core::open_edge_count(&d.mesh), zc_core::non_manifold_edge_count(&d.mesh)), (0, 0));
+    }
+    #[test]
+    fn a_tee_near_the_end_of_a_long_edge_is_stitched() {
+        // final --seed 149 --first 3: перенос тела из двух копий FINAL
+        // оставил вершину в 24 мкм от конца ребра длиной 30 мм — Т-стык
+        // (0.0008 длины) не брался, 3 открытых ребра
+        let path = format!("{}/tests/fixtures/bench_final.3mf", env!("CARGO_MANIFEST_DIR")).replace(std::path::MAIN_SEPARATOR, "/");
+        let mut d = Doc::empty(0);
+        import_3mf(&mut d, &Json::parse(&format!(r#"{{"path":"{}"}}"#, path)).unwrap()).unwrap();
+        let j = |s: &str| Json::parse(s).unwrap();
+        exec(&mut d, "bevel_edges", &j(r#"{"points":[[95.695,215.5,1.0]],"size":1.7,"segments":2}"#)).unwrap();
+        exec(&mut d, "transform_body", &j(r#"{"move":[-0.93,3.3,-2.52],"copies":1}"#)).unwrap();
+        exec(&mut d, "transform_body", &j(r#"{"move":[4.7,-1.56,4.02]}"#)).unwrap();
+        assert_eq!(zc_core::fold_kinds(&d.mesh).0, 0);
+        assert_eq!((zc_core::open_edge_count(&d.mesh), zc_core::non_manifold_edge_count(&d.mesh)), (0, 0));
+    }
+    #[test]
+    fn a_moved_cone_is_not_doubled_by_a_rebuild() {
+        // final --seed 156 --first 5 (полка): у старого проекта в снимке base
+        // нет surfs, и повтор истории оставлял поверхности конца истории —
+        // заново сдвинутый конус ложился на прежний, и круглых граней
+        // становилось на одну больше с каждой правкой шага
+        let path = format!("{}/tests/fixtures/bench_shelf.3mf", env!("CARGO_MANIFEST_DIR")).replace(std::path::MAIN_SEPARATOR, "/");
+        let mut d = Doc::empty(0);
+        import_3mf(&mut d, &Json::parse(&format!(r#"{{"path":"{}"}}"#, path)).unwrap()).unwrap();
+        let j = |s: &str| Json::parse(s).unwrap();
+        // шаг как в call: выполнить и записать в историю
+        let rec = |d: &mut Doc, name: &str, a: &str| {
+            exec(d, name, &j(a)).unwrap();
+            d.hist.push(Json::obj(vec![("command", Json::str(name)), ("args", j(a)), ("status", Json::str("ok")), ("change", Json::Null)]));
+        };
+        rec(&mut d, "add_frustum", r#"{"from":[55.5952,26.8,1.3236],"to":[55.5952,23.2,1.3236],"r1":1.4,"r2":3.8,"segments":24,"operation":"cut"}"#);
+        rec(&mut d, "transform_body", r#"{"move":[0.32,-3.34,0.83]}"#);
+        let n = |d: &Doc| match crate::paint::round_faces(&d.mesh, d.get("surfs")) { Json::Arr(a) => a.len(), _ => 0 };
+        let n0 = n(&d);
+        for r2 in ["3.3", "3.8", "3.8"] {
+            edit_step(&mut d, &j(&format!(r#"{{"index":17,"args":{{"r2":{r2}}}}}"#))).unwrap();
+        }
+        assert_eq!(n(&d), n0);
     }
 }

@@ -920,13 +920,16 @@ function paintCopy(pt, p, n){
 // запись круглой поверхности в curvedSurfs (без дублей — повтор истории
 // строит те же тела). Бит в бит с remember_surf (src/doc.rs)
 function rememberSurf(S){
+  if(!curvedSurfs.some(o => sameSurf(o, S))) curvedSurfs.push(S);
+}
+// o — та же круглая поверхность, что S. Бит в бит с same_surf (src/doc.rs)
+function sameSurf(o, S){
   const near = (a, b) => Math.abs(a[0]-b[0]) + Math.abs(a[1]-b[1]) + Math.abs(a[2]-b[2]) < 1e-4;
   const close = (a, b) => Math.abs(a - b) < 1e-6;
   const round = S.k === 'cyl' || S.k === 'cone';
-  if(!curvedSurfs.some(o => o.k === S.k && close(o.r, S.r) && near(o.c, S.c) && (!S.e || near(o.e, S.e))
+  return o.k === S.k && close(o.r, S.r) && near(o.c, S.c) && (!S.e || near(o.e, S.e))
        && (!round || (close(o.t0, S.t0) && close(o.t1, S.t1))) && (S.k !== 'cone' || close(o.r2, S.r2))
-       && (S.k !== 'tor' || (close(o.R, S.R) && close(o.h, S.h)))))
-    curvedSurfs.push(S);
+       && (S.k !== 'tor' || (close(o.R, S.R) && close(o.h, S.h)));
 }
 // круглые грани тела вращения — по участкам профиля (радиус, высота вдоль
 // оси): ровный радиус — цилиндр, наклон — конус; плоские кольца и участки
@@ -4056,7 +4059,7 @@ function applyBodyTransform(tris, mats, keep){
   // покраска и поверхности скруглений тела переезжают вместе с ним (копии —
   // тоже): раньше перенос, поворот, зеркало теряли покраску — точка грани
   // оставалась на старом месте. Решаем по старой сетке, пока она на месте
-  const newPaints = [], newSurfs = [];
+  const newPaints = []; let newSurfs = [];
   const uni = M => { // равномерный масштаб: длины столбцов матрицы равны
     const e = M.elements, a = Math.hypot(e[0], e[1], e[2]), b = Math.hypot(e[4], e[5], e[6]), c = Math.hypot(e[8], e[9], e[10]);
     return Math.abs(a - b) < 1e-6 && Math.abs(a - c) < 1e-6 ? a : 0;
@@ -4092,6 +4095,10 @@ function applyBodyTransform(tris, mats, keep){
       newSurfs.push(T);
     }
   }
+  // без дублей: в старом проекте (снимок base без surfs) повтор истории
+  // оставляет поверхности конца истории, и тело, сдвинутое заново, ложится
+  // своей поверхностью на прежнюю сдвинутую. Бит в бит с move_paints_surfs
+  newSurfs = newSurfs.filter((S, i) => !newSurfs.slice(0, i).some(o => sameSurf(o, S)));
   const arr = new Float32Array(cur.length * 9);
   let o = 0;
   for(const t of cur) for(const p of t){ arr[o++] = p.x; arr[o++] = p.y; arr[o++] = p.z; }
@@ -20418,9 +20425,12 @@ function zcToolList(){
 // тела-инструменты (конус, вращение, заметание, отверстие, лофт) — с
 // 21.12.2026: хвост булевой оставлял загибы молча (plate --seed 96 --first
 // 15, final --seed 98 --first 9); теперь лестница и, если не взяла, отказ
+// bevel_outline — с 22.12.2026: фаска дна цилиндра с отверстием в стенке
+// поднимает низ веера отверстия, 3 загиба молча (cylinder --seed 154
+// --first 10); лестница их снимает
 const SOLID_TOOLS = ['add_frustum', 'add_revolve', 'add_sweep', 'add_hole', 'loft_profiles', 'revolve_profile', 'sweep_profile'];
-const HEALTH_GUARD = ['extrude_face', 'cut_through', 'cut_plane', 'add_text', 'shell_body', 'move_edge', 'mirror_body', 'bevel_edges', ...SOLID_TOOLS];
-const FOLD_GUARD = ['extrude_face', 'cut_through', 'cut_plane', 'add_text', 'shell_body', 'move_edge', 'bevel_edges', ...SOLID_TOOLS];
+const HEALTH_GUARD = ['extrude_face', 'cut_through', 'cut_plane', 'add_text', 'shell_body', 'move_edge', 'mirror_body', 'bevel_edges', 'bevel_outline', ...SOLID_TOOLS];
+const FOLD_GUARD = ['extrude_face', 'cut_through', 'cut_plane', 'add_text', 'shell_body', 'move_edge', 'bevel_edges', 'bevel_outline', ...SOLID_TOOLS];
 // pattern {count, axis_point, axis, angle}: команда строит тело один раз,
 // а режет/добавляет его count раз по кругу — одной операцией и одним шагом
 // отмены (плавники по стенке, отверстия по фланцу)

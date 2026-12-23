@@ -1434,6 +1434,9 @@ function healTJunctions(){
     const L2 = abx*abx + aby*aby + abz*abz;
     if(L2 < 1e-9) return -1;
     const R = 0.011;
+    // отступ от концов: 1e-3 длины, на ребре длиннее 5 мм — 5 мкм (бит в бит
+    // с cand_on в core/src/lib.rs; final --seed 149 --first 3)
+    const e = Math.min(1e-3, 0.005 / Math.sqrt(L2));
     const x0 = Math.floor((Math.min(A[0], B[0]) - R) / H), x1 = Math.floor((Math.max(A[0], B[0]) + R) / H);
     const y0 = Math.floor((Math.min(A[1], B[1]) - R) / H), y1 = Math.floor((Math.max(A[1], B[1]) + R) / H);
     const z0 = Math.floor((Math.min(A[2], B[2]) - R) / H), z1 = Math.floor((Math.max(A[2], B[2]) + R) / H);
@@ -1441,7 +1444,7 @@ function healTJunctions(){
       if(i === i1 || i === i2) return false;
       const vx = VX[i*3], vy = VX[i*3+1], vz = VX[i*3+2];
       const tp = ((vx-A[0])*abx + (vy-A[1])*aby + (vz-A[2])*abz) / L2;
-      if(tp <= 1e-3 || tp >= 1-1e-3) return false;
+      if(tp <= e || tp >= 1-e) return false;
       const qx = A[0]+abx*tp, qy = A[1]+aby*tp, qz = A[2]+abz*tp;
       return Math.hypot(vx-qx, vy-qy, vz-qz) <= 0.01;
     };
