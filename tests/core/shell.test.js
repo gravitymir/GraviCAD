@@ -7,7 +7,7 @@ const assert = require('node:assert/strict');
 const {loadCore} = require('./load.js');
 const {makeSolids} = require('./solids.js');
 
-const core = loadCore(['earClip', 'meshBoolean', 'planarPatches', 'coplanarFaceTris', 'patchLoops', 'polygonWithHolesTris', 'shellInnerTris']);
+const core = loadCore(['earClip', 'meshBoolean', 'planarPatches', 'coplanarFaceTris', 'patchLoops', 'polygonWithHolesTris', 'selfCross', 'shellInnerTris']);
 const {V, box, frustum, flat, volume, edgeStats} = makeSolids(core.THREE);
 const near = (a, b, tol, msg) => assert.ok(Math.abs(a - b) <= tol, `${msg}: ${a} vs ${b} (±${tol})`);
 const idx = a => Array.from({length: a.length / 9}, (_, i) => i);

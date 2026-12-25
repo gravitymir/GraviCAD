@@ -24,3 +24,4 @@ debug
 /exports
 /target_test
 /target_check
+/tests/stress/target

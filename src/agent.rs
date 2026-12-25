@@ -279,6 +279,20 @@ struct Tab {
     hidden: bool,
 }
 
+/// Браузер держит поток вкладки открытым? Закрытая вкладка закрывает и сокет,
+/// а молчит и живая — пока её единственный поток считает
+fn connected(s: &TcpStream) -> bool {
+    if s.set_nonblocking(true).is_err() {
+        return false;
+    }
+    let r = s.peek(&mut [0u8; 1]);
+    let _ = s.set_nonblocking(false);
+    match r {
+        Ok(n) => n > 0,
+        Err(e) => e.kind() == std::io::ErrorKind::WouldBlock,
+    }
+}
+
 /// Вкладка не ответила за `timeout`, но считает дальше — JS однопоточный, и
 /// прервать булеву посреди счёта нельзя. Раньше следующая команда уходила
 /// поверх незаконченной; теперь мост говорит «занято», пока вкладка не
@@ -293,6 +307,9 @@ struct Bridge {
     /// которую пользователь переключился. Раньше команда уходила во все
     /// сразу — две вкладки выполняли её обе, а агент видел один ответ
     leader: Option<u64>,
+    /// вкладка пропала не по своей воле (не подтвердила команду, оборвался
+    /// поток): она сама вернётся через секунды — её стоит подождать
+    lost: Option<Instant>,
     next_id: u64,
     next_tab: u64,
     /// ответы вкладок по id команды
@@ -318,7 +335,13 @@ fn bridge() -> &'static (Mutex<Bridge>, Condvar) {
             std::thread::sleep(Duration::from_secs(15));
             let (m, _) = bridge();
             let mut st = m.lock().unwrap();
-            st.tabs.retain_mut(|t| t.stream.write_all(b": ping\n\n").and_then(|_| t.stream.flush()).is_ok());
+            // событием, а не комментарием: по нему вкладка видит, что поток жив
+            let had = st.tabs.len();
+            st.tabs.retain_mut(|t| t.stream.write_all(b"event: ping\ndata: 1\n\n").and_then(|_| t.stream.flush()).is_ok());
+            if st.tabs.len() < had {
+                println!("editor tab lost: the event stream is closed");
+                st.lost = Some(Instant::now());
+            }
             // вкладка, считавшая команду, закрылась — ответа уже не будет
             if st.inflight.as_ref().is_some_and(|f| !st.tabs.iter().any(|t| t.id == f.3)) {
                 st.inflight = None;
@@ -332,7 +355,10 @@ fn bridge() -> &'static (Mutex<Bridge>, Condvar) {
             Mutex::new(Bridge {
                 tabs: Vec::new(),
                 leader: None,
-                next_id: 1,
+                lost: None,
+                // от часов: вкладка помнит выполненные номера и переживает
+                // перезапуск сервера, с единицы они бы повторились
+                next_id: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_millis() as u64),
                 next_tab: 1,
                 results: HashMap::new(),
                 pending: std::collections::HashSet::new(),
@@ -373,7 +399,7 @@ pub fn open_events(mut stream: TcpStream, tab: Option<u64>) {
     if stream.write_all(head.as_bytes()).and_then(|_| stream.flush()).is_err() {
         return;
     }
-    let (m, _) = bridge();
+    let (m, cv) = bridge();
     let mut st = m.lock().unwrap();
     let id = tab.unwrap_or_else(|| {
         st.next_tab += 1;
@@ -389,6 +415,8 @@ pub fn open_events(mut stream: TcpStream, tab: Option<u64>) {
     st.tabs.push(Tab { id, stream, stale: false, hidden: false });
     // только что открытая вкладка и есть та, на которую смотрит пользователь
     st.leader = Some(id);
+    st.lost = None;
+    cv.notify_all(); // команда могла ждать возвращения вкладки
 }
 
 /// Сеанс получил новую версию: сказать вкладкам сразу, по SSE. Опрос сеанса
@@ -579,9 +607,22 @@ fn call_tab(tool: &str, args: &Json, timeout: Duration) -> Result<Json, String> 
     // получение (/agent/ack); нет ответа за ACK_WAIT — вкладка мертва,
     // отдаём команду следующей.
     const ACK_WAIT: Duration = Duration::from_secs(5);
+    // Молчит, но поток открыт, а другой вкладки нет — она занята, а не
+    // закрыта: ждём дольше. Раньше живую вкладку отбрасывали, пока та
+    // раскладывала тяжёлую модель, и агент видел «not open in a browser»
+    const BUSY_WAIT: Duration = Duration::from_secs(60);
     st.pending.insert(id);
     loop {
+        // подтверждение или ответ пришли, пока ждали вкладку (команду с тем
+        // же id вкладка второй раз не выполняет)
+        if st.acked.remove(&id) || st.results.contains_key(&id) {
+            break;
+        }
         let Some(lead_id) = pick_tab(&st) else {
+            if let Some(left) = st.lost.and_then(|t| LOST_WAIT.checked_sub(t.elapsed())).filter(|_| st.tabs.is_empty()) {
+                st = cv.wait_timeout(st, left.max(Duration::from_millis(1))).unwrap().0;
+                continue;
+            }
             st.leader = None;
             st.pending.remove(&id);
             if st.tabs.iter().any(|t| t.stale) {
@@ -595,11 +636,16 @@ fn call_tab(tool: &str, args: &Json, timeout: Duration) -> Result<Json, String> 
         st.leader = Some(lead_id);
         let tab = st.tabs.iter_mut().find(|t| t.id == lead_id).expect("вкладка только что найдена");
         if tab.stream.write_all(frame.as_bytes()).and_then(|_| tab.stream.flush()).is_ok() {
-            let until = Instant::now() + ACK_WAIT;
+            let sent = Instant::now();
+            let mut until = sent + ACK_WAIT;
             while !st.acked.contains(&id) && !st.results.contains_key(&id) {
                 let now = Instant::now();
                 if now >= until {
-                    break;
+                    let busy = st.tabs.iter().all(|t| t.id == lead_id || t.stale) && st.tabs.iter().any(|t| t.id == lead_id && connected(&t.stream));
+                    if !busy || now >= sent + BUSY_WAIT {
+                        break;
+                    }
+                    until = now + Duration::from_secs(1);
                 }
                 st = cv.wait_timeout(st, until - now).unwrap().0;
             }
@@ -608,6 +654,8 @@ fn call_tab(tool: &str, args: &Json, timeout: Duration) -> Result<Json, String> 
             }
         }
         st.tabs.retain(|t| t.id != lead_id); // закрылась или молчит
+        println!("editor tab lost: '{tool}' was not acknowledged");
+        st.lost = Some(Instant::now());
         st.leader = None;
     }
     let lead = st.leader.unwrap_or(0);
@@ -647,10 +695,21 @@ fn no_tab_message() -> String {
 /// подтверждать версию, о которой мы ничего не знаем, нельзя.
 const PROTOCOL_VERSIONS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
 
-/// есть ли живая вкладка (не устаревшая страница), которой можно отдать команду
+/// Потерянная вкладка переподключается сама (EventSource — через 3 с, сторож
+/// в app.js — до 5 с): ждём её, а не отвечаем сразу «не открыта»
+const LOST_WAIT: Duration = Duration::from_secs(12);
+
+/// есть ли живая вкладка (не устаревшая страница), которой можно отдать
+/// команду. Только что пропавшую ждём: иначе команда посреди работы молча
+/// уходила документу сервера, а модель там могла быть прежней
 fn tab_live() -> bool {
-    let (m, _) = bridge();
-    m.lock().unwrap().tabs.iter().any(|t| !t.stale)
+    let (m, cv) = bridge();
+    let mut st = m.lock().unwrap();
+    while st.tabs.is_empty() {
+        let Some(left) = st.lost.and_then(|t| LOST_WAIT.checked_sub(t.elapsed())) else { return false };
+        st = cv.wait_timeout(st, left.max(Duration::from_millis(1))).unwrap().0;
+    }
+    st.tabs.iter().any(|t| !t.stale)
 }
 
 /// POST /mcp: один JSON-RPC запрос → (HTTP-статус, тело JSON или пусто)
@@ -1314,6 +1373,18 @@ mod tests {
         // ошибкой (и списком того, что работает без него), а не зависает
         let (_, b) = mcp(br#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"screenshot","arguments":{}}}"#);
         assert!(b.contains("\"isError\":true") && b.contains("not open in a browser") && b.contains("add_frustum"));
+    }
+
+    /// занятая вкладка (поток открыт) отличается от закрытой
+    #[test]
+    fn a_silent_tab_is_not_a_closed_one() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let tab = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let (srv, _) = l.accept().unwrap();
+        assert!(connected(&srv));
+        drop(tab);
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!connected(&srv));
     }
 
     /// Вшитый `web/tools.js` разбирается, и `tools/list` без вкладки не пуст:

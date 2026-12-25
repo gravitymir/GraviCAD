@@ -89,7 +89,20 @@ fn closed_two_manifold(idx: &[usize]) -> bool {
 }
 
 fn solid(tris: &[f64]) -> Option<Manifold> {
-    let (pos, mut idx) = index(tris);
+    solid_by(tris, |p| p)
+}
+
+/// То же, но вершины узнаются по исходным координатам, а стоят там, куда
+/// их переносит `at`. Узнавать их после переноса нельзя: у тела без сетки
+/// 0.001 есть вершины ближе микрона, отражение сводило их ключи в один, и
+/// boolmesh отказывал (shelf --wide 23900003: запасной движок, 12 тысяч
+/// разрывов, 400 с)
+fn solid_by(tris: &[f64], at: impl Fn([f64; 3]) -> [f64; 3]) -> Option<Manifold> {
+    let (mut pos, mut idx) = index(tris);
+    for p in pos.chunks_exact_mut(3) {
+        let q = at([p[0], p[1], p[2]]);
+        p.copy_from_slice(&q);
+    }
     fix_orientation(&mut idx);
     if !closed_two_manifold(&idx) {
         return None;
@@ -946,6 +959,158 @@ pub fn manifold_boolean(a: &[f64], b: &[f64], op: Op) -> Option<Vec<f32>> {
     Some(out)
 }
 
+/// Независимая проверка объединения: сквозь тела пускаются RAYS² лучей вдоль
+/// z, и длина материала на каждом сравнивается у входов (внутри хоть одного)
+/// и у итога. Ответ — на скольких лучах они разошлись больше 0.05 мм.
+/// Объёму самого итога верить нельзя: boolmesh изредка отдаёт замкнутое тело
+/// без дыр и загибов, но без куска (plate --wide 10900004: 384 мм³)
+pub fn union_ray_misses(parts: &[f64], out: &[f64]) -> usize {
+    const RAYS: usize = 96;
+    let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
+    for p in parts.chunks_exact(3) {
+        for i in 0..2 {
+            lo[i] = lo[i].min(p[i]);
+            hi[i] = hi[i].max(p[i]);
+        }
+    }
+    let st = [(hi[0] - lo[0]) / RAYS as f64, (hi[1] - lo[1]) / RAYS as f64];
+    if !(st[0] > 0.0 && st[1] > 0.0) {
+        return 0;
+    }
+    // луч — внутри своей клетки, в стороне от середины и у каждого по-своему:
+    // ровная решётка попадала бы на рёбра и вертикальные стенки
+    let at = |i: usize, j: usize| {
+        let h = |k: usize| (k as f64 * 0.6180339887498949).fract() * 0.8 + 0.1;
+        [lo[0] + (i as f64 + h(i * 131 + j * 17 + 3)) * st[0], lo[1] + (j as f64 + h(i * 29 + j * 211 + 7)) * st[1]]
+    };
+    let lens = |m: &[f64]| -> Vec<f64> {
+        let mut hits: Vec<Vec<(f64, i32)>> = vec![Vec::new(); RAYS * RAYS];
+        for t in m.chunks_exact(9) {
+            let area = (t[3] - t[0]) * (t[7] - t[1]) - (t[4] - t[1]) * (t[6] - t[0]);
+            if area == 0.0 {
+                continue;
+            }
+            let cell = |x: f64, i: usize| (((x - lo[i]) / st[i]).floor().max(0.0) as usize).min(RAYS - 1);
+            let (x0, x1) = (t[0].min(t[3]).min(t[6]), t[0].max(t[3]).max(t[6]));
+            let (y0, y1) = (t[1].min(t[4]).min(t[7]), t[1].max(t[4]).max(t[7]));
+            for i in cell(x0, 0)..=cell(x1, 0) {
+                for j in cell(y0, 1)..=cell(y1, 1) {
+                    let [x, y] = at(i, j);
+                    let e = |a: usize, b: usize| ((t[b] - t[a]) * (y - t[a + 1]) - (t[b + 1] - t[a + 1]) * (x - t[a])) / area;
+                    let (u, v, w) = (e(3, 6), e(6, 0), e(0, 3));
+                    if u > 0.0 && v > 0.0 && w > 0.0 {
+                        hits[i * RAYS + j].push((u * t[2] + v * t[5] + w * t[8], if area < 0.0 { 1 } else { -1 }));
+                    }
+                }
+            }
+        }
+        hits.iter_mut().map(|h| {
+            h.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let (mut w, mut from, mut len) = (0, 0.0, 0.0);
+            for &(z, d) in h.iter() {
+                if w <= 0 && w + d > 0 {
+                    from = z;
+                } else if w > 0 && w + d <= 0 {
+                    len += z - from;
+                }
+                w += d;
+            }
+            len
+        }).collect()
+    };
+    lens(parts).iter().zip(lens(out)).filter(|(a, b)| (*a - b).abs() > 0.05).count()
+}
+
+thread_local! {
+    /// вход последнего join_copies: тело и копии подряд
+    /// и сколько лучей разошлось уже у голой булевой (самопересечённый вход)
+    static PARTS: std::cell::RefCell<(Vec<f64>, usize)> = const { std::cell::RefCell::new((Vec::new(), 0)) };
+}
+
+pub const JOIN_RAY_MISSES: usize = 2;
+
+/// union_ray_misses для тела, собранного последним join_copies и уже
+/// починенного: лечилки тоже умеют терять куски. Только новые расхождения —
+/// сверх тех, что были до доводки и починки. Один-два луча у самой кромки
+/// расходятся и у хорошего тела (shelf --wide 18000002), потерянный кусок
+/// задевает десятки: предел — JOIN_RAY_MISSES
+pub fn joined_ray_misses(out: &[f32]) -> usize {
+    PARTS.with(|p| {
+        let p = p.borrow();
+        union_ray_misses(&p.0, &out.iter().map(|&x| x as f64).collect::<Vec<f64>>()).saturating_sub(p.1)
+    })
+}
+
+/// сколько попыток у join_copies
+pub const JOIN_ATTEMPTS: u32 = 4;
+
+/// Объединение тела с копиями одной его части без промежуточного
+/// округления: копии (`body` через `mats`, по 16 чисел, столбцами)
+/// соединяются по одной в f64 и топологией, а не склейкой по 0.001 мм, и до
+/// f32 доходит только итог. Прежний путь округлял тело после каждой копии:
+/// вершины съезжали с общих плоскостей на микрон, следующая копия резала их
+/// заново, и щепки копились (plate --wide --seed 29 --first 2: 2 загиба,
+/// 98 с). Вход из f32 — до 1e-4, копии — до 1e-7: шум f32 (4e-6 на 100 мм)
+/// иначе разводит совпавшие плоскости. `None` — вход не замкнут, boolmesh
+/// отказал или объём невозможен; тогда копии соединяет вызывающий.
+///
+/// `attempt` — попытка, их JOIN_ATTEMPTS: 0 — допуск boolmesh 1e-5 мм (почти
+/// совпавшие вершины сливаются, а не оставляют щепку мельче f32), 1 — без
+/// допуска, 2 — без допуска, и копии сдвинуты на единицы микрон (каждая по-своему).
+/// 3 — без допуска, копии округлены до 1 мкм, как в самой модели.
+/// 4…19 — без допуска, сдвиг по восьми октантам: 4…11 те же единицы микрон,
+/// 12…19 втрое дальше (см. JOIN_EXTRA в doc.rs).
+/// Доводка сдвинутых иногда теряет объём (grid --wide 17200002: 102842 мм³ вместо
+/// 119726), поэтому итог сверяют с объёмом первой попытки
+pub fn join_copies(base: &[f64], body: &[f64], mats: &[f64], attempt: u32) -> Option<Vec<f32>> {
+    let eps = if attempt == 0 { 1e-5 } else { 0.0 };
+    let r = |x: f64, k: f64| (x * k).round() / k + 0.0;
+    let vol = |m: &Manifold| m.hs.chunks_exact(3).map(|h| {
+        let (a, b, c) = (m.ps[h[0].tail], m.ps[h[1].tail], m.ps[h[2].tail]);
+        a.x * (b.y * c.z - b.z * c.y) - a.y * (b.x * c.z - b.z * c.x) + a.z * (b.x * c.y - b.y * c.x)
+    }).sum::<f64>() / 6.0;
+    let mut all: Vec<f64> = base.to_vec();
+    let mut cur = solid_by(base, |p| p.map(|x| r(x, 1e4)))?;
+    cur.eps = cur.eps.max(eps);
+    let (mut lo, mut hi) = (vol(&cur), vol(&cur));
+    for (n, m) in mats.chunks_exact(16).enumerate() {
+        let shift = |i: usize| if attempt >= 4 {
+            let o = attempt as usize - 4;
+            let k = if o < 8 { 1.0 } else { 3.0 };
+            (if o >> i & 1 == 1 { -k } else { k }) * [0.0021, 0.00135, 0.0027][(i + n) % 3] * (n % 3 + 1) as f64
+        } else if attempt == 2 { [0.0021, -0.00135, 0.0027][(i + n) % 3] * (n % 3 + 1) as f64 } else { 0.0 };
+        let det = m[0] * (m[5] * m[10] - m[9] * m[6]) - m[4] * (m[1] * m[10] - m[9] * m[2]) + m[8] * (m[1] * m[6] - m[5] * m[2]);
+        let at = |p: [f64; 3]| {
+            let [x, y, z] = p.map(|x| r(x, 1e4));
+            let s = 1.0 / (m[3] * x + m[7] * y + m[11] * z + m[15]);
+            [0, 1, 2].map(|i| r((m[i] * x + m[i + 4] * y + m[i + 8] * z + m[i + 12]) * s + shift(i), if attempt == 3 { 1e3 } else { 1e7 }))
+        };
+        let mut src = Vec::with_capacity(body.len());
+        for t in body.chunks_exact(9) {
+            for k in if det < 0.0 { [0, 2, 1] } else { [0, 1, 2] } {
+                src.extend_from_slice(&t[k * 3..k * 3 + 3]);
+            }
+        }
+        all.extend(src.chunks_exact(3).flat_map(|p| at([p[0], p[1], p[2]])));
+        let mut p = solid_by(&src, at)?;
+        p.eps = p.eps.max(eps);
+        let v = vol(&p);
+        (lo, hi) = (lo.max(v), hi + v);
+        cur = compute_boolean(&cur, &p, OpType::Add).ok()?;
+    }
+    let raw: Vec<f64> = cur.hs.iter().flat_map(|h| { let p = cur.ps[h.tail]; [p.x, p.y, p.z] }).collect();
+    let miss = union_ray_misses(&all, &raw);
+    PARTS.with(|p| *p.borrow_mut() = (all, miss));
+    let (v, tol) = (vol(&cur), 0.01f64.max(hi.abs() * 1e-6));
+    if !(v >= lo - tol && v <= hi + tol) {
+        return None;
+    }
+    let mut ps: Vec<[f64; 3]> = cur.ps.iter().map(|p| [p.x, p.y, p.z]).collect();
+    let mut tris: Vec<[usize; 3]> = cur.hs.chunks_exact(3).map(|h| [h[0].tail, h[1].tail, h[2].tail]).collect();
+    tidy_flat(&mut ps, &mut tris);
+    Some(tris.iter().flatten().flat_map(|&v| ps[v].map(|x| x as f32 + 0.0)).collect())
+}
+
 /// Движок булевых на сервере: 0 — exact (`mesh_boolean`), 1 — boolmesh с
 /// запасным exact. Во вкладке движок выбирает geom.js (GEOM_BOOL_ENGINE).
 static ENGINE: AtomicU8 = AtomicU8::new(1);
@@ -963,12 +1128,20 @@ pub fn bool_engine() -> &'static str {
     if ENGINE.load(Ordering::Relaxed) == 1 { "boolmesh" } else { "exact" }
 }
 
-/// Чем посчитана последняя булева `bool_auto` (как geomLastEngine во
-/// вкладке): 1 — exact, 2 — boolmesh.
-static LAST: AtomicU8 = AtomicU8::new(1);
+thread_local! {
+    /// Чем посчитана последняя булева `bool_auto` (как geomLastEngine во
+    /// вкладке): 1 — exact, 2 — boolmesh.
+    /// У каждого потока своя: стороны зеркала считаются параллельно
+    static LAST: std::cell::Cell<u8> = const { std::cell::Cell::new(1) };
+}
 
 pub fn last_bool_engine() -> &'static str {
-    if LAST.load(Ordering::Relaxed) == 2 { "boolmesh" } else { "exact" }
+    if LAST.get() == 2 { "boolmesh" } else { "exact" }
+}
+
+/// последнее тело собрал join_copies — для last_bool_engine
+pub fn note_boolmesh() {
+    LAST.set(2);
 }
 
 fn vol32(p: &[f32]) -> f64 {
@@ -1029,11 +1202,11 @@ pub fn boolmesh_or_exact(a: &[f64], b: &[f64], op: Op) -> Option<(Vec<f32>, &'st
 /// во вкладке): boolmesh (с точным движком, если boolmesh добавил загибов),
 /// отказал — mesh_boolean. Второе — чем посчитано.
 pub fn bool_auto(a: &[f64], b: &[f64], op: Op) -> Result<(Vec<f32>, &'static str), NeedJs> {
-    LAST.store(1, Ordering::Relaxed);
+    LAST.set(1);
     if ENGINE.load(Ordering::Relaxed) == 1 {
         if let Some((v, used)) = boolmesh_or_exact(a, b, op) {
             if used == "boolmesh" {
-                LAST.store(2, Ordering::Relaxed);
+                LAST.set(2);
             }
             return Ok((v, used));
         }
@@ -1066,6 +1239,34 @@ mod tests {
             })
             .sum::<f64>()
             / 6.0
+    }
+
+    /// вершины ближе микрона: у тела ключи 0.001 разные, у сдвинутой копии
+    /// совпали бы — связи берутся с тела, и boolmesh не отказывает
+    #[test]
+    fn a_copy_keeps_the_topology_of_its_body() {
+        let slab: Vec<f64> = cube(0.0, 0.0, 0.0, 10.0).chunks_exact(3).flat_map(|p| [if p[0] > 0.0 { 0.0009 } else { 0.0004 }, p[1], p[2]]).collect();
+        let mut m = [0.0; 16];
+        (m[0], m[5], m[10], m[15], m[12], m[13]) = (1.0, 1.0, 1.0, 1.0, 0.0003, 20.0);
+        let moved: Vec<f64> = slab.chunks_exact(3).flat_map(|p| [p[0] + 0.0003, p[1] + 20.0, p[2]]).collect();
+        assert!(solid(&slab).is_some());
+        assert!(solid(&moved).is_none());
+        assert!(join_copies(&slab, &slab, &m, 1).is_some());
+    }
+
+    /// лучи: целое объединение сходится, потерянный куб — нет
+    #[test]
+    fn rays_see_a_lost_copy() {
+        let a = cube(0.0, 0.0, 0.0, 10.0);
+        let mut m = [0.0; 16];
+        (m[0], m[5], m[10], m[15], m[12]) = (1.0, 1.0, 1.0, 1.0, 5.0);
+        for k in 0..JOIN_ATTEMPTS {
+            let u = join_copies(&a, &a, &m, k).unwrap();
+            assert!((vol(&u) - 1500.0).abs() < 1.5, "{k}: {}", vol(&u));
+            assert_eq!(joined_ray_misses(&u), 0, "{k}");
+            let one: Vec<f32> = a.iter().map(|&x| x as f32).collect();
+            assert!(joined_ray_misses(&one) > 100, "{k}");
+        }
     }
 
     /// Тетраэдр A(0) B(1) C(2) D(3), нормали наружу. Ребро AB разбито

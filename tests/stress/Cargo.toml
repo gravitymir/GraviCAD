@@ -1,0 +1,7 @@
+[package]
+name = "stress"
+version = "0.1.0"
+edition = "2024"
+description = "Стресс-прогон GraviCAD: случайные операции через MCP (без зависимостей)"
+
+[workspace]

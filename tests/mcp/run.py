@@ -1768,7 +1768,7 @@ def folds_from_an_edit_are_healed_not_refused():
     Три отказа из стресса, зерно 2. Все три — плёнка нулевой толщины в
     плоской грани, и до захода 67 команда её даже не пробовала починить:
     `fix_folds` звали только импорт, выдавливание и переносы тела.
-    * шестерня, `shell_body`: в плоскости z = 0.025 дна кармана 316
+    * шестерня, `shell_body` (со стенкой 2.3): в плоскости z = 0.025 дна кармана 316
       треугольников одной ориентации и один обратной площадью 0.16 мм² —
       щепка длиной 17 мм и высотой 18 мкм (новая свеча `flip_needles` с
       порогом 0.05 мм; в `tidy_slivers` порог 0.01 мм и щепку пропускает);
@@ -1784,14 +1784,21 @@ def folds_from_an_edit_are_healed_not_refused():
     call('new_shape', {'shape': 'gear'})
     call('cut_plane', {'point': [-67.1794, 19.6507, 6.065], 'normal': [0, 0, 1]})
     call('transform_body', {'move': [-1.25, -3.22, -3.74], 'copies': 1})
-    d = call('shell_body', {'thickness': 2.3})
+    # стенка 2.3 здесь прежде «выходила»: полость замкнута, загибы вылечены,
+    # а стенки двух сцепленных колёс проходили сквозь друг друга на 3.3 мм
+    # (25.12.2026) — теперь это отказ, модель не тронута
+    try:
+        call('shell_body', {'thickness': 2.3})
+    except McpError as e:
+        assert 'collides with another wall' in str(e), str(e)
+    else:
+        raise AssertionError('walls run through each other: the shell must be refused')
+    near(call('get_state')['volume_mm3'], 151005.79, 0.1, 'gear is untouched')
+    d = call('shell_body', {'thickness': 1.5})
     closed(d, 'hollowed gear')
     assert d['folded_edges'] == 0, d
-    # 79220.585 до лечилки; переворот щепки по всему телу менял объём на
-    # 0.078 мм³ (79220.507), лестница на окне вокруг загибов (19.12.2026) —
-    # на 0.255 мм³, тоже в допуске; сервер и вкладка — те же числа
-    near(d['volume_mm3'], 79220.33, 0.01, 'hollowed gear volume')
-    near(d['volume_change_mm3'], -71785.457, 0.01, 'hollowed gear change')
+    near(d['volume_mm3'], 52864.80, 0.01, 'hollowed gear volume')
+    near(d['volume_change_mm3'], 52864.80 - 151005.79, 0.02, 'hollowed gear change')
 
     call('import_3mf', {'path': 'tests/fixtures/bench_plate.3mf'})
     d = call('move_edge', {'point': [6.071, 110.571, 0.8], 'distance': 1.88, 'end': 'straight'})

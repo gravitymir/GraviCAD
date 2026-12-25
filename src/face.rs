@@ -40,8 +40,11 @@ fn seg_cross2(a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2]) -> bool {
     ((o1 > 0.0) != (o2 > 0.0)) && ((o3 > 0.0) != (o4 > 0.0))
 }
 
+/// ребро (по ключам) → треугольники
+pub type EdgeAdj = HashMap<(K, K), Vec<usize>>;
+
 /// edgeAdjacency: ребро (по ключам) → треугольники
-fn edge_adjacency(pos: &[f32]) -> HashMap<(K, K), Vec<usize>> {
+pub fn edge_adjacency(pos: &[f32]) -> EdgeAdj {
     let mut m: HashMap<(K, K), Vec<usize>> = HashMap::new();
     for t in 0..pos.len() / 9 {
         for e in 0..3 {
@@ -77,17 +80,23 @@ struct Cut {
 
 /// facePatchAt(tri): связная копланарная область вокруг треугольника
 pub fn face_patch_at(pos: &[f32], guides: &[Guide], tri: usize) -> Patch {
-    patch_rec(pos, guides, tri, false, None)
+    face_patch_with(pos, guides, &edge_adjacency(pos), tri)
 }
 
-fn patch_rec(pos: &[f32], guides: &[Guide], tri: usize, reseeded: bool, plane: Option<(V3, f64, u32)>) -> Patch {
+/// То же по готовой карте рёбер этой сетки. Карта — вся сетка, и дороже
+/// самой заливки: кто ищет много граней подряд (краски), строит её один раз
+pub fn face_patch_with(pos: &[f32], guides: &[Guide], eadj: &EdgeAdj, tri: usize) -> Patch {
+    patch_rec(pos, guides, eadj, tri, false, None)
+}
+
+fn patch_rec(pos: &[f32], guides: &[Guide], eadj: &EdgeAdj, tri: usize, reseeded: bool, plane: Option<(V3, f64, u32)>) -> Patch {
     if !reseeded {
         let o = tri * 9;
         let (a, b, c) = (at(pos, o), at(pos, o + 3), at(pos, o + 6));
         let lmax = mx(mx(length(sub(a, b)), length(sub(b, c))), length(sub(c, a)));
         let alt = length(cross(sub(b, a), sub(c, a))) / mx(lmax, 1e-9);
         if alt < 0.1 {
-            let first = patch_rec(pos, guides, tri, true, None);
+            let first = patch_rec(pos, guides, eadj, tri, true, None);
             let (mut big, mut big_a) = (None, 0.0);
             for &t in &first.tris {
                 let q = t * 9;
@@ -101,7 +110,7 @@ fn patch_rec(pos: &[f32], guides: &[Guide], tri: usize, reseeded: bool, plane: O
                 }
             }
             let Some(big) = big.filter(|&b| b != tri) else { return first };
-            let again = patch_rec(pos, guides, big, true, None);
+            let again = patch_rec(pos, guides, eadj, big, true, None);
             return if again.tris.contains(&tri) { again } else { first };
         }
     }
@@ -155,7 +164,6 @@ fn patch_rec(pos: &[f32], guides: &[Guide], tri: usize, reseeded: bool, plane: O
         let e_len = tb - ta;
         mn(tb, l) - mx(ta, 0.0) > mn(0.04, e_len * 0.45)
     };
-    let eadj = edge_adjacency(pos);
     let tri_count = pos.len() / 9;
     let cent2 = |t: usize| {
         let o = t * 9;
@@ -377,7 +385,7 @@ fn patch_rec(pos: &[f32], guides: &[Guide], tri: usize, reseeded: bool, plane: O
             let cc = [cc[0] * s, cc[1] * s, cc[2] * s];
             let dn = dot(nn, cc);
             if dot(nn, n0) < 0.9999999 || (dn - d0).abs() > 0.001 {
-                return patch_rec(pos, guides, tri, true, Some((nn, dn, plane.map_or(1, |p| p.2 + 1))));
+                return patch_rec(pos, guides, eadj, tri, true, Some((nn, dn, plane.map_or(1, |p| p.2 + 1))));
             }
         }
     }
@@ -633,6 +641,35 @@ fn widen_edges(pos: &[f32], tris: &[usize], n: V3, wall: bool) -> (Vec<(K, K, V3
         eo.push((o, air));
     }
     (b, eo)
+}
+
+/// patchWallsLean: сдвинутая на `d` вдоль n грань вылезет сквозь соседние
+/// стенки. Вырез: стенка за выпуклым ребром уходит под грань (дно
+/// пирамиды) — опущенная грань шире тела и торчит наружу, а сетка при этом
+/// замкнута и объём сходится с «площадь × глубина» (pyramid --wide
+/// --seed 119: 14933 мм³ вместо 15552). Поднятие: стенка кармана нависает
+/// над дном. Увод вбок меньше 0.02 мм не считаем: это округление вершин
+pub fn patch_walls_lean(pos: &[f32], tris: &[usize], n: V3, d: f64) -> bool {
+    let inpatch: HashSet<usize> = tris.iter().copied().collect();
+    let mut dir: HashMap<(K, K), usize> = HashMap::new();
+    for t in 0..pos.len() / 9 {
+        if inpatch.contains(&t) {
+            continue;
+        }
+        for e in 0..3 {
+            dir.insert((key_at(pos, t * 9 + e * 3), key_at(pos, t * 9 + ((e + 1) % 3) * 3)), t);
+        }
+    }
+    let n = unit(n);
+    boundary(pos, tris).iter().any(|(k1, k2, a, q)| {
+        let Some(&t) = dir.get(&(*k2, *k1)) else { return false };
+        let o = unit(cross(sub(*q, *a), n));
+        let (p0, p1, p2) = (at(pos, t * 9), at(pos, t * 9 + 3), at(pos, t * 9 + 6));
+        let m = unit(cross(sub(p1, p0), sub(p2, p0)));
+        let (mo, mn) = (dot(m, o), dot(m, n));
+        let side = if d < 0.0 { mo } else { -mo };
+        side > 1e-3 && -mn * d.abs() > 0.02 * side
+    })
 }
 
 fn patch_widen(pos: &[f32], tris: &[usize], n: V3, eps: f64, wall: bool) -> HashMap<K, V3> {

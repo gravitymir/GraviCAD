@@ -463,4 +463,76 @@ fn respond(stream: &mut TcpStream, status: &str, ctype: &str, extra: &[String], 
     let _ = stream.write_all(head.as_bytes());
     let _ = stream.write_all(body);
     let _ = stream.flush();
+    wait_client_close(stream);
+}
+
+/// Первым соединение закрывает клиент (длина ответа ему известна). Закрой
+/// его сервер — запись TIME_WAIT осталась бы на порту сервера, и Windows,
+/// выдав клиенту тот же порт снова, молча выбрасывала бы его SYN: после
+/// запроса с большим телом номера прежнего соединения ушли вперёд новых.
+/// Клиент 21 с висел в connect и получал WSAETIMEDOUT (10060)
+fn wait_client_close(stream: &mut TcpStream) {
+    use std::io::Read;
+    let until = std::time::Instant::now() + CLIENT_CLOSE_WAIT;
+    let mut sink = [0u8; 4096];
+    loop {
+        let left = until.saturating_duration_since(std::time::Instant::now());
+        // нулевой срок set_read_timeout не принимает
+        if left.is_zero() || stream.set_read_timeout(Some(left)).is_err() {
+            return;
+        }
+        match stream.read(&mut sink) {
+            Ok(0) | Err(_) => return,
+            Ok(_) => {}
+        }
+    }
+}
+
+/// Сколько ждать клиента, который не закрывает соединение сам
+const CLIENT_CLOSE_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+    use std::time::{Duration, Instant};
+
+    /// ответ целиком, без ожидания закрытия
+    fn ask(body: usize) -> (TcpStream, std::thread::JoinHandle<()>) {
+        let l = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = l.local_addr().unwrap();
+        let srv = std::thread::spawn(move || handle(l.accept().unwrap().0));
+        let mut c = TcpStream::connect(addr).unwrap();
+        c.write_all(format!("POST /api/role HTTP/1.1\r\nContent-Length: {body}\r\n\r\n").as_bytes()).unwrap();
+        c.write_all(&vec![0u8; body]).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut got = Vec::new();
+        while !(got.ends_with(b"main") || got.ends_with(b"test")) {
+            let mut b = [0u8; 512];
+            let n = c.read(&mut b).unwrap();
+            assert!(n > 0, "сервер закрыл соединение раньше ответа");
+            got.extend_from_slice(&b[..n]);
+        }
+        (c, srv)
+    }
+
+    /// иначе TIME_WAIT на стороне сервера роняет следующие подключения
+    #[test]
+    fn the_client_closes_the_connection_first() {
+        let (mut c, srv) = ask(1_000_000);
+        c.set_read_timeout(Some(Duration::from_millis(300))).unwrap();
+        assert!(c.read(&mut [0u8; 8]).is_err(), "сервер закрыл соединение первым");
+        let t = Instant::now();
+        drop(c);
+        srv.join().unwrap();
+        assert!(t.elapsed() < Duration::from_secs(1), "сервер не заметил, что клиент ушёл");
+    }
+
+    /// клиент, который не закрывает соединение, не держит поток вечно
+    #[test]
+    fn a_client_that_never_closes_is_let_go() {
+        let (c, srv) = ask(10);
+        srv.join().unwrap();
+        drop(c);
+    }
 }

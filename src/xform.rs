@@ -281,6 +281,66 @@ pub fn on_tris(pos: &[f32], tris: &mut dyn Iterator<Item = usize>, p: V3) -> boo
     false
 }
 
+/// Треугольники по ячейкам для on_tris и face_at, ответ тот же: ячейка
+/// берётся одной монотонной функцией и у точки, и у коробки треугольника с
+/// запасом 0.06 (пороги 0.02 и 0.05), и порядок в ячейке прежний, так что подходящий треугольник в ячейке точки есть всегда. Перебор всех
+/// треугольников на каждую линию стоил зеркалу плитки 35–58 с
+/// (plate --wide 17200002, 24500000)
+pub struct OnTris<'a> {
+    pos: &'a [f32],
+    lo: V3,
+    cell: V3,
+    grid: Vec<Vec<u32>>,
+}
+impl<'a> OnTris<'a> {
+    const N: usize = 32;
+    pub fn new(pos: &'a [f32], tris: &mut dyn Iterator<Item = usize>) -> Self {
+        let tris: Vec<usize> = tris.collect();
+        let bx = |t: usize| {
+            let mut b = Bx::empty();
+            for k in 0..3 {
+                b.add(at(pos, t * 9 + k * 3));
+            }
+            b
+        };
+        let mut all = Bx::empty();
+        for &t in &tris {
+            let b = bx(t);
+            all.add(b.min);
+            all.add(b.max);
+        }
+        let sz = all.size();
+        let mut s = OnTris { pos, lo: all.min, cell: [0, 1, 2].map(|k| jmax(sz[k] / Self::N as f64, 0.1)), grid: vec![Vec::new(); Self::N.pow(3)] };
+        for &t in &tris {
+            let mut b = bx(t);
+            b.expand(0.06);
+            let (l, h) = (s.at(b.min), s.at(b.max));
+            for i in l[0]..=h[0] {
+                for j in l[1]..=h[1] {
+                    for k in l[2]..=h[2] {
+                        s.grid[(i * Self::N + j) * Self::N + k].push(t as u32);
+                    }
+                }
+            }
+        }
+        s
+    }
+    fn at(&self, p: V3) -> [usize; 3] {
+        [0, 1, 2].map(|k| (((p[k] - self.lo[k]) / self.cell[k]).floor().max(0.0) as usize).min(Self::N - 1))
+    }
+    fn near(&self, p: V3) -> impl Iterator<Item = usize> + '_ {
+        let [i, j, k] = self.at(p);
+        self.grid[(i * Self::N + j) * Self::N + k].iter().map(|&t| t as usize)
+    }
+    pub fn has(&self, p: V3) -> bool {
+        on_tris(self.pos, &mut self.near(p), p)
+    }
+    /// solids::face_at по всей сетке (grid построен по всем треугольникам)
+    pub fn face_at(&self, p: V3, normal: Option<V3>) -> Option<usize> {
+        crate::solids::face_among(self.pos, &mut self.near(p), p, normal)
+    }
+}
+
 /// makeFaceTester(pos): точка в плоскости и в пределах какого-то треугольника
 pub struct FaceTester<'a> {
     pos: &'a [f32],

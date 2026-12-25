@@ -3496,6 +3496,21 @@ function boolmeshBooleanOrNull(aTris, bTris, op){
   return new Float32Array(X.memory.buffer, X.zc_out(), len).slice();
 }
 let boolmeshUsedExact = false;
+// Все копии массива разом, с одним округлением в конце (join_copies в ядре):
+// base — тело, body — копируемая часть (числа по 9 на треугольник), mats —
+// матрицы, attempt — попытка (0…JOIN_ATTEMPTS-1). null — ядра нет или вход не годится: соединять по одной
+const JOIN_ATTEMPTS = 4, JOIN_RAY_MISSES = 2;
+function joinCopiesOrNull(base, body, mats, attempt){
+  if(!geomRustOn() || GEOM_BOOL_ENGINE !== 'boolmesh') return null;
+  const X = geomCore.exports, n = 2 + base.length + body.length + mats.length * 16;
+  const sp = X.zc_seg(n), S = new Float64Array(X.memory.buffer, sp, n);
+  S[0] = base.length; S[1] = body.length;
+  S.set(base, 2); S.set(body, 2 + base.length);
+  mats.forEach((M, i) => S.set(M.elements, 2 + base.length + body.length + i * 16));
+  const len = X.zc_join_copies(attempt);
+  if(X.zc_stat() !== 0) return null;
+  return new Float32Array(X.memory.buffer, X.zc_out(), len).slice();
+}
 // Булева выбранным движком: boolmesh или Manifold; null — движок exact или
 // вход не годится, тогда считает meshBoolean. Ставит geomLastEngine
 function engineBooleanOrNull(aTris, bTris, op){

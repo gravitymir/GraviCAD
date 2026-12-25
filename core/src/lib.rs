@@ -34,7 +34,7 @@ pub mod jsmath;
 pub mod jspow;
 pub use boolean::{mesh_boolean, NeedJs, Op};
 mod manifold_bool;
-pub use manifold_bool::{bool_auto, bool_engine, boolmesh_or_exact, last_bool_engine, manifold_boolean, set_bool_engine};
+pub use manifold_bool::{bool_auto, bool_engine, boolmesh_or_exact, join_copies, joined_ray_misses, union_ray_misses, JOIN_RAY_MISSES, JOIN_ATTEMPTS, last_bool_engine, manifold_boolean, note_boolmesh, set_bool_engine};
 mod chord;
 pub use chord::js_hypot2;
 mod earcut;
@@ -980,6 +980,26 @@ mod ffi {
                 0
             }
         }
+    }
+
+    // join_copies: SEG = [чисел тела, чисел копируемой части, они сами,
+    // матрицы по 16]; zc_stat: 0 — готово, 1 — соединять по одной
+    #[unsafe(no_mangle)]
+    pub extern "C" fn zc_join_copies(attempt: u32) -> usize {
+        let r = SEG.with(|s| {
+            let s = s.borrow();
+            let (a, b) = (2 + s[0] as usize, 2 + s[0] as usize + s[1] as usize);
+            super::join_copies(&s[2..a], &s[a..b], &s[b..], attempt)
+        });
+        STAT.with(|c| c.set(r.is_none() as _));
+        OUT.with(|o| *o.borrow_mut() = r.unwrap_or_default());
+        OUT.with(|o| o.borrow().len())
+    }
+
+    // joined_ray_misses: IN = тело после починки
+    #[unsafe(no_mangle)]
+    pub extern "C" fn zc_joined_misses() -> usize {
+        IN.with(|b| super::joined_ray_misses(&b.borrow()))
     }
 
     // для сверки с THREE.ShapeUtils.triangulateShape: SEG = [число контуров,

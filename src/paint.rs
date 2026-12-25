@@ -6,7 +6,7 @@ use crate::agent::Json;
 use crate::jsnum::num;
 use crate::sketch::Guide;
 use crate::solids::{adds, cross, dot, length, normalize, scale, sub, V3};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use zc_core::jsmath::{js_asin, js_cos};
 use zc_core::{js_hypot2, js_hypot3, key_of};
 
@@ -393,6 +393,11 @@ pub struct Ctx<'a> {
     pub pos: &'a [f32],
     pub guides: &'a [Guide],
     pub surfs: Vec<Surf>, // curvedSurfs.concat(inferredSurfs())
+    // карты сетки — одни на все грани, строятся при первой нужде: на плитке
+    // (262 крашеные грани) карта заново на каждую грань была почти всем
+    // временем paint_face
+    eadj: std::cell::OnceCell<crate::face::EdgeAdj>,
+    curved: std::cell::OnceCell<crate::face::EdgeAdj>, // только рёбра скруглений
 }
 
 impl<'a> Ctx<'a> {
@@ -402,7 +407,7 @@ impl<'a> Ctx<'a> {
             _ => Vec::new(),
         };
         surfs.extend(inferred_surfs(hard));
-        Ctx { pos, guides, surfs }
+        Ctx { pos, guides, surfs, eadj: Default::default(), curved: Default::default() }
     }
 
     fn tri_on(&self, u: usize) -> bool {
@@ -417,20 +422,23 @@ impl<'a> Ctx<'a> {
         let p = self.pos;
         let nt = p.len() / 9;
         let key = |o: usize| key_of(p[o] as f64, p[o + 1] as f64, p[o + 2] as f64);
-        let mut em: HashMap<((i64, i64, i64), (i64, i64, i64)), Vec<usize>> = HashMap::new();
-        for u in 0..nt {
-            if !self.tri_on(u) {
-                continue;
-            }
-            for e in 0..3 {
-                let (k1, k2) = (key(u * 9 + e * 3), key(u * 9 + ((e + 1) % 3) * 3));
-                if k1 == k2 {
+        let em = self.curved.get_or_init(|| {
+            let mut em = crate::face::EdgeAdj::new();
+            for u in 0..nt {
+                if !self.tri_on(u) {
                     continue;
                 }
-                let ek = if k1 < k2 { (k1, k2) } else { (k2, k1) };
-                em.entry(ek).or_default().push(u);
+                for e in 0..3 {
+                    let (k1, k2) = (key(u * 9 + e * 3), key(u * 9 + ((e + 1) % 3) * 3));
+                    if k1 == k2 {
+                        continue;
+                    }
+                    let ek = if k1 < k2 { (k1, k2) } else { (k2, k1) };
+                    em.entry(ek).or_default().push(u);
+                }
             }
-        }
+            em
+        });
         let mut seen = vec![false; nt];
         let mut out = vec![t];
         let mut stack = vec![t];
@@ -458,7 +466,10 @@ impl<'a> Ctx<'a> {
 
     /// paintRegionAt(t): всё скругление целиком или плоская область грани
     pub fn region_at(&self, t: usize) -> Vec<usize> {
-        self.curved_region_at(t).unwrap_or_else(|| crate::face::face_patch_at(self.pos, self.guides, t).tris)
+        self.curved_region_at(t).unwrap_or_else(|| {
+            let eadj = self.eadj.get_or_init(|| crate::face::edge_adjacency(self.pos));
+            crate::face::face_patch_with(self.pos, self.guides, eadj, t).tris
+        })
     }
 
     /// paintRegionAt(t, true): всё тело под t — связная часть сетки
@@ -471,13 +482,28 @@ impl<'a> Ctx<'a> {
     }
 }
 
+/// Поиск грани под точкой для многих красок одной сетки: треугольники по
+/// ячейкам и зонд строятся один раз. У плитки после двух массивов и зеркала
+/// 11.6 тысячи красок, и каждая перебирала все треугольники: перенос красок
+/// зеркалом шёл 33 с из 34 (plate --wide 17200002)
+#[derive(Default)]
+pub struct Finder<'a> {
+    near: std::cell::OnceCell<crate::xform::OnTris<'a>>,
+    probe: std::cell::OnceCell<crate::face::Probe>,
+}
+impl<'a> Finder<'a> {
+    fn face_at(&self, pos: &'a [f32], p: V3, n: V3) -> Option<usize> {
+        self.near.get_or_init(|| crate::xform::OnTris::new(pos, &mut (0..pos.len() / 9))).face_at(p, Some(n))
+    }
+}
+
 /// paintFaceAt: грань краски по точке и нормали; грань сдвинули — лучом вдоль нормали
-pub fn face_of(pos: &[f32], probe: &mut Option<crate::face::Probe>, p: V3, n: V3) -> Option<usize> {
+pub fn face_of<'a>(pos: &'a [f32], find: &Finder<'a>, p: V3, n: V3) -> Option<usize> {
     let n = normalize(n);
-    if let Some(t) = crate::solids::face_at(pos, p, Some(n)) {
+    if let Some(t) = find.face_at(pos, p, n) {
         return Some(t);
     }
-    let pr = probe.get_or_insert_with(|| crate::face::Probe::new(pos));
+    let pr = find.probe.get_or_init(|| crate::face::Probe::new(pos));
     let origin = adds(p, n, 500.0);
     let dir = [-n[0], -n[1], -n[2]];
     for (_, t) in pr.hits(origin, dir, 1000.0, true) {
@@ -527,11 +553,11 @@ impl Paint {
 pub fn resolve(ctx: &Ctx, paints: &[Paint]) -> (Vec<u8>, Vec<bool>) {
     let mut out = vec![0u8; ctx.pos.len() / 9];
     let mut lost = Vec::with_capacity(paints.len());
-    let mut probe = None;
+    let probe = Finder::default();
     let mut comp = None;
     for pt in paints {
         let (p, n) = pt.pn();
-        match face_of(ctx.pos, &mut probe, p, n) {
+        match face_of(ctx.pos, &probe, p, n) {
             Some(t) => {
                 lost.push(false);
                 // out[u] = pt.f (Uint8Array: по модулю 256)
@@ -554,13 +580,13 @@ pub fn paint_faces(ctx: &Ctx, paints: &mut Vec<Paint>, faces: &[(V3, V3)], f: f6
         return Err("filament must be 1…8".into());
     }
     let mut res = Vec::new();
-    let mut probe = None;
+    let probe = Finder::default();
     // сетка в цикле не меняется: треугольник каждой краски ищется один раз
     // (как в paintFaces; иначе 262 грани plate — 34 тысячи поисков)
     let mut at: Vec<Option<Option<usize>>> = vec![None; paints.len()];
     let mut comp = None;
     for &(p, n) in faces {
-        let Some(t) = crate::solids::face_at(ctx.pos, p, Some(normalize(n))) else {
+        let Some(t) = probe.face_at(ctx.pos, p, normalize(n)) else {
             res.push(Json::obj(vec![("lost", Json::Bool(true))]));
             continue;
         };
@@ -570,7 +596,7 @@ pub fn paint_faces(ctx: &Ctx, paints: &mut Vec<Paint>, faces: &[(V3, V3)], f: f6
         paints.retain(|pt| {
             let u = *at[i].get_or_insert_with(|| {
                 let (pp, pn) = pt.pn();
-                face_of(ctx.pos, &mut probe, pp, pn)
+                face_of(ctx.pos, &probe, pp, pn)
             });
             i += 1;
             // грань краску тела не снимает — она ляжет сверху (поздняя

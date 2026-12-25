@@ -1559,105 +1559,15 @@ fn fix_fold_pairs(m: &mut Vec<f32>) {
     }
 }
 
-fn apply_body_transform(d: &mut Doc, tris: Option<Vec<usize>>, mats: &[crate::xform::M4], keep: bool) -> Result<Vec<(&'static str, Json)>, String> {
-    let pos = d.mesh.clone();
-    let nt = pos.len() / 9;
-    if nt == 0 {
-        return Err("the model is empty".into());
-    }
-    let body: Vec<usize> = tris.unwrap_or_else(|| (0..nt).collect());
-    let mut in_body = vec![false; nt];
-    for &t in &body {
-        in_body[t] = true;
-    }
-    let v = |o: usize| [pos[o] as f64, pos[o + 1] as f64, pos[o + 2] as f64];
-    let mut cur: Vec<[V3; 3]> = (0..nt).filter(|&t| keep || !in_body[t]).map(|t| [v(t * 9), v(t * 9 + 3), v(t * 9 + 6)]).collect();
-    let v0 = mesh_volume(&pos);
-    let snap = d.snap();
-    let mut used_bool = false;
-    for m in mats {
-        // bodyTrisTransformed: через матрицу, до 0.001 мм и во float32, как
-        // сама модель (копия на оригинале иначе расходилась с ним на 2e-7 мм —
-        // двойные грани и щели); зеркало — обход наоборот
-        let flip = crate::xform::det(m) < 0.0;
-        let f = |x: f64| q3(x) as f32 as f64;
-        // заход 70: грань, лежащая на плоскости зеркала (все три вершины
-        // сдвигаются отражением меньше чем на 0.01 мм), остаётся где была —
-        // её отражение ложится на неё вершина в вершину, и булева склеивает.
-        // Иначе вершины грани, округлённые до 0.001 мм и не лежащие в одной
-        // плоскости, отражались с округлением мимо себя на 1…2 мкм, и вместо
-        // склейки выходила плёнка (final --seed 11 --first 18). Только
-        // такие грани: держать на месте любую вершину у плоскости нельзя —
-        // перекошенные рёбра, пересекающие плоскость, ломали булеву
-        // (зеркало FINAL по z = 26.3668: 6 открытых рёбер)
-        let key = |p: V3| ((p[0] + 0.0).to_bits(), (p[1] + 0.0).to_bits(), (p[2] + 0.0).to_bits());
-        let mut fixed: std::collections::HashSet<(u64, u64, u64)> = std::collections::HashSet::new();
-        if flip {
-            for &t in &body {
-                let on = (0..3).all(|k| { let o = v(t * 9 + k * 3); let q = crate::xform::apply(m, o);
-                    let (dx, dy, dz) = (q[0] - o[0], q[1] - o[1], q[2] - o[2]); dx * dx + dy * dy + dz * dz < 1e-4 });
-                if on {
-                    for k in 0..3 { fixed.insert(key(v(t * 9 + k * 3))); }
-                }
-            }
-        }
-        let piece: Vec<[V3; 3]> = body.iter().map(|&t| {
-            let p: Vec<V3> = (0..3).map(|k| { let o = v(t * 9 + k * 3);
-                if fixed.contains(&key(o)) { return o; }
-                let q = crate::xform::apply(m, o); [f(q[0]), f(q[1]), f(q[2])] }).collect();
-            if flip { [p[0], p[2], p[1]] } else { [p[0], p[1], p[2]] }
-        }).collect();
-        let mut pb = crate::xform::Bx::empty();
-        for t in &piece {
-            for q in t {
-                pb.add(*q);
-            }
-        }
-        pb.expand(0.01);
-        if cur.iter().any(|t| tri_box(t).intersects(&pb)) {
-            cur = union_tris(&cur, &piece)?;
-            used_bool = true;
-        } else {
-            cur.extend(piece);
-        }
-    }
-    if cur.is_empty() {
-        return Err("the result is empty".into());
-    }
-    // линии и жёсткие рёбра на теле: концы и середина лежат на его треугольниках
-    let mut bbox = crate::xform::body_box(&pos, &body);
-    bbox.expand(0.05);
-    let on_body = |p: V3| bbox.contains(p) && crate::xform::on_tris(&pos, &mut body.iter().copied(), p);
-    let seg_on = |a: V3, b: V3| on_body(a) && on_body(b) && on_body(scale_v(add_v(a, b), 0.5));
-    let move_segs = |list: &Json| -> Json {
-        let Json::Arr(items) = list else { return list.clone() };
-        let mut out = Vec::new();
-        for s in items {
-            let Some((a, b)) = seg_pts(s) else {
-                out.push(s.clone());
-                continue;
-            };
-            let on = seg_on(a, b);
-            if !on || keep {
-                out.push(s.clone());
-            }
-            if on {
-                for m in if keep { mats } else { &mats[..1] } {
-                    out.push(seg_with(s, crate::xform::apply(m, a), crate::xform::apply(m, b)));
-                }
-            }
-        }
-        Json::Arr(out)
-    };
-    let new_guides = move_segs(&d.guides);
-    let new_hard = move_segs(&d.hard);
-    let (new_paints, new_surfs) = move_paints_surfs(d, &pos, &body, &in_body, mats, keep);
-    let arr: Vec<f32> = cur.iter().flat_map(|t| t.iter().flat_map(|q| [q[0] as f32, q[1] as f32, q[2] as f32])).collect();
-    d.push_undo(snap);
-    let mut m2 = arr;
-    if let Some(c) = zc_core::cleanup_mesh(&m2) {
-        m2 = c;
-    }
+/// открытые и немногообразные рёбра
+fn tears(m: &[f32]) -> usize {
+    zc_core::open_edge_count(m) + zc_core::non_manifold_edge_count(m)
+}
+
+/// Хвост лечилок после переноса, зеркала и массива: из нескольких путей
+/// берётся тот, где меньше разрывов, при равенстве — загибов.
+/// `used_bool` — тело вышло из булевой (щепки по линии стыка)
+fn settle(m2: Vec<f32>, used_bool: bool, lock: &zc_core::Lock) -> Vec<f32> {
     // Хвост после булевой считается дважды — с лечилкой и без, — и берётся
     // тот, у кого меньше открытых и немногообразных рёбер (при равенстве —
     // загибов). `heal_all` бралась без всякой проверки, а она не всегда
@@ -1669,11 +1579,10 @@ fn apply_body_transform(d: &mut Doc, tris: Option<Vec<usize>>, mats: &[crate::xf
     // --first 11`) она сама открытых рёбер не убирает (3 до и 3 после),
     // зато после неё `tidy_after_bool` убирает все три. Поэтому решает
     // не она сама, а итог хвоста
-    let lock = d.lock();
     // копии срослись — щепки по линии стыка (линии ещё прежние, как во вкладке)
     let finish = |mut m: Vec<f32>| -> Vec<f32> {
         if used_bool {
-            if let Some(t) = zc_core::tidy_after_bool(&m, &lock) {
+            if let Some(t) = zc_core::tidy_after_bool(&m, lock) {
                 m = t;
             }
             fix_fold_pairs(&mut m);
@@ -1688,10 +1597,9 @@ fn apply_body_transform(d: &mut Doc, tris: Option<Vec<usize>>, mats: &[crate::xf
     // 1…3 и прежних повторов (8 случаев) такой хвост ни разу не выиграл;
     // выигрывал он, только когда лечилка рёбер не прибавляла (3 → 3, и
     // чистка после неё закрывала все)
-    let tears = |m: &[f32]| zc_core::open_edge_count(m) + zc_core::non_manifold_edge_count(m);
-    let healed = if zc_core::open_edge_count(&m2) > 0 {
-        let t0 = tears(&m2);
-        zc_core::heal_all(&m2).filter(|h| tears(h) <= t0).map(&finish)
+    let heal = |m2: &[f32]| if zc_core::open_edge_count(m2) > 0 {
+        let t0 = tears(m2);
+        zc_core::heal_all(m2).filter(|h| tears(h) <= t0).map(&finish)
     } else {
         None
     };
@@ -1699,9 +1607,9 @@ fn apply_body_transform(d: &mut Doc, tris: Option<Vec<usize>>, mats: &[crate::xf
     // когда обычная оставила тело порванным: у стенки бывает законный
     // встречный треугольник в той же плоскости, и они уничтожали друг
     // друга (поворот после среза, final --seed 103 --first 18: дыра 1.3 мм²)
-    let healed2 = if zc_core::open_edge_count(&m2) > 0 && healed.as_ref().map_or(true, |h| tears(h) > 0) {
-        let t0 = tears(&m2);
-        zc_core::heal_all_keep_coplanar(&m2).filter(|h| tears(h) <= t0).map(&finish)
+    let heal2 = |m2: &[f32], healed: &Option<Vec<f32>>| if zc_core::open_edge_count(m2) > 0 && healed.as_ref().map_or(true, |h| tears(h) > 0) {
+        let t0 = tears(m2);
+        zc_core::heal_all_keep_coplanar(m2).filter(|h| tears(h) <= t0).map(&finish)
     } else {
         None
     };
@@ -1717,7 +1625,18 @@ fn apply_body_transform(d: &mut Doc, tris: Option<Vec<usize>>, mats: &[crate::xf
     // --first 14: булева чистая, после tidy_after_bool и fix_fold_pairs —
     // 3 загиба, которых лестница не снимает)
     let raw = if used_bool { Some(m2.clone()) } else { None };
-    let mut best = finish(m2);
+    let torn = if zc_core::open_edge_count(&m2) > 0 { Some(m2.clone()) } else { None };
+    // хвосты с лечилками и без друг от друга не зависят — считаем разом
+    let (healed, healed2, mut best) = if torn.is_some() {
+        std::thread::scope(|s| {
+            let hs = s.spawn(|| { let h = heal(&m2); let h2 = heal2(&m2, &h); (h, h2) });
+            let best = finish(m2.clone());
+            let (h, h2) = hs.join().unwrap_or((None, None));
+            (h, h2, best)
+        })
+    } else {
+        (None, None, finish(m2))
+    };
     if let Some(h) = healed {
         if score(&h) < score(&best) {
             best = h;
@@ -1782,6 +1701,22 @@ fn apply_body_transform(d: &mut Doc, tris: Option<Vec<usize>>, mats: &[crate::xf
             best = h;
         }
     }
+    // сетка до лечилок, края дыр сварены шире (2.5 мкм), и Т-стыки: поворот
+    // копии FINAL на 90° (final --seed 171 --first 13) округлил вершины вдоль
+    // острого ребра, и у дыр они разошлись на 1.8–2.4 мкм — сварка на
+    // 1.1 мкм их не брала, а лечилка закрывала дыры ребром на четырёх
+    // треугольниках. Только когда все хвосты оставили тело порванным, и
+    // только если разрывов стало строго меньше
+    if score(&best).0 > 0 {
+        if let Some(w) = torn.and_then(|m| zc_core::weld_open_vertices(&m, 0.0025).0) {
+            let w = zc_core::cleanup_mesh(&w).unwrap_or(w);
+            let w = zc_core::heal_tj_loop(&w, 42).unwrap_or(w);
+            let w = finish(zc_core::cleanup_mesh(&w).unwrap_or(w));
+            if score(&w).0 < score(&best).0 {
+                best = w;
+            }
+        }
+    }
     // голая булева — последней, против итога всех хвостов, и только
     // безупречная (без дыр и загибов), когда хвосты такой не дали. С
     // загибами она выигрывала на копии FINAL (2 загиба против 4 у чистки;
@@ -1793,7 +1728,365 @@ fn apply_body_transform(d: &mut Doc, tris: Option<Vec<usize>>, mats: &[crate::xf
             best = r;
         }
     }
-    m2 = best;
+    best
+}
+
+fn flat_of(t: &[[V3; 3]]) -> Vec<f32> {
+    t.iter().flat_map(|t| t.iter().flat_map(|q| [q[0] as f32, q[1] as f32, q[2] as f32])).collect()
+}
+fn tris_of(m: &[f32]) -> Vec<[V3; 3]> {
+    m.chunks_exact(9).map(|c| { let v = |o: usize| [c[o] as f64, c[o + 1] as f64, c[o + 2] as f64]; [v(0), v(3), v(6)] }).collect()
+}
+
+/// объём тот же с точностью до починки: 0.1% и 0.5 мм³
+fn same_volume(a: f64, b: f64) -> bool {
+    (a - b).abs() <= 0.5f64.max(a.abs() * 1e-3)
+}
+
+/// починить промежуточное тело массива; целое возвращается как есть. Объём
+/// меняться не вправе: полому куполу лечилки снимали внутреннюю оболочку, и
+/// сплошное тело сходило за целое (dome --wide 17200000: 66198 → 147386 мм³)
+fn mend(m: Vec<f32>, used_bool: bool, d: &Doc) -> Vec<f32> {
+    let score = |m: &[f32]| (tears(m), zc_core::fold_kinds(m).0);
+    let s0 = score(&m);
+    if s0 == (0, 0) {
+        return m;
+    }
+    let c = zc_core::cleanup_mesh(&m).unwrap_or_else(|| m.clone());
+    let mut d2 = d.clone();
+    d2.mesh = settle(c, used_bool, &d.lock());
+    if zc_core::fold_kinds(&d2.mesh).0 > 0 {
+        fix_folds(&mut d2);
+    }
+    // −0 → 0: лечилки вкладки и сервера расходились знаком нуля
+    if score(&d2.mesh) < s0 && same_volume(mesh_volume(&m), mesh_volume(&d2.mesh)) { d2.mesh.iter().map(|x| x + 0.0).collect() } else { m }
+}
+
+/// сдвиги копии массива, мм: по осям и по диагонали. Дальше 1 мкм — когда
+/// ближе не вышло (pyramid --wide --seed 20 --first 2: общая плоскость,
+/// хорда проведена в ней дважды при любом сдвиге на 1 мкм)
+const NUDGES: [V3; 20] = [
+    [0.001, 0.0, 0.0], [0.0, 0.001, 0.0], [0.0, 0.0, 0.001], [-0.001, 0.0, 0.0], [0.0, -0.001, 0.0], [0.0, 0.0, -0.001],
+    [0.001, 0.001, 0.001], [-0.001, -0.001, -0.001],
+    [0.002, 0.0, 0.0], [0.0, 0.002, 0.0], [0.0, 0.0, 0.002], [-0.002, 0.0, 0.0], [0.0, -0.002, 0.0], [0.0, 0.0, -0.002],
+    [0.005, 0.0, 0.0], [0.0, 0.005, 0.0], [0.0, 0.0, 0.005], [-0.005, 0.0, 0.0], [0.0, -0.005, 0.0], [0.0, 0.0, -0.005],
+];
+/// на тяжёлом теле (треугольников) — только первые восемь: попытка — секунды
+const NUDGE_HEAVY: usize = 20000;
+/// больше загибов после округления до 0.001 — тело берётся без сетки
+const JOIN_GRID_FOLDS: usize = 20;
+/// Плёнка — стенка копии легла на стенку тела с разницей в микрон — уходит,
+/// если сдвинуть копию в другую сторону, а в какую, заранее не известно:
+/// plate --wide 21200002 — 9 направлений из 16, 22700002 — два (17 и 19).
+/// Пробуются, только если у первых попыток осталось не больше
+/// JOIN_EXTRA_BAD дефектов: где их десятки, не помогло ни одно (22400000)
+const JOIN_EXTRA: [[u32; 5]; 2] = [[5, 7, 9, 17, 19], [4, 8, 11, 14, 18]];
+const JOIN_EXTRA_BAD: usize = 10;
+
+/// все копии массива разом (zc_core::join_copies); None — копии ничего не
+/// касаются (булева не нужна) или тело вышло с дырами либо загибами.
+/// `first` — первые четыре попытки, `extra` — дополнительные направления:
+/// у массива сразу за первыми, у зеркала отдельно и последними (сдвиг
+/// плоскости помогает чаще; plate --wide 24400000: 31 с → 54, когда они шли
+/// перед ним).
+/// `grid` — годится только тело на сетке 0.001: у переноса копией есть свои
+/// попытки (сварка щели), а тело без сетки рвёт следующий поворот (тест
+/// a_rotate_after_a_copy_leaves_no_folds_on_final)
+fn join_whole(pos: &[f32], body: &[usize], cur: &[[V3; 3]], mats: &[crate::xform::M4], grid: bool, first: bool, extra: bool, d: &Doc) -> Option<Vec<f32>> {
+    let part: Vec<[V3; 3]> = body.iter().map(|&t| [0, 3, 6].map(|k| { let o = t * 9 + k; [pos[o] as f64, pos[o + 1] as f64, pos[o + 2] as f64] })).collect();
+    let mut seen: Vec<crate::xform::Bx> = cur.iter().map(tri_box).collect();
+    let touch = mats.iter().any(|m| {
+        let bs: Vec<crate::xform::Bx> = part.iter().map(|t| tri_box(&t.map(|v| crate::xform::apply(m, v)))).collect();
+        let mut pb = crate::xform::Bx::empty();
+        for t in &part {
+            for &v in t {
+                pb.add(crate::xform::apply(m, v));
+            }
+        }
+        pb.expand(0.01);
+        let hit = seen.iter().any(|b| b.intersects(&pb));
+        seen.extend(bs);
+        hit
+    });
+    if !touch {
+        return None;
+    }
+    let fl = |t: &[[V3; 3]]| t.iter().flatten().flatten().copied().collect::<Vec<f64>>();
+    let m: Vec<f64> = mats.iter().flatten().copied().collect();
+    let (base, part) = (fl(cur), fl(&part));
+    // Ok(Err(n)) — попытка не годится, n дефектов; Err — вход не годится
+    // вовсе. Объём сверяется с первой попыткой
+    let attempt = |k: u32, v0: Option<f64>| -> (f64, Result<Result<Vec<f32>, usize>, ()>) {
+        let Some(u) = zc_core::join_copies(&base, &part, &m, k) else { return (0.0, Err(())) };
+        let v = mesh_volume(&u);
+        if v0.is_some_and(|v0| !same_volume(v0, v)) {
+            return (v, Ok(Err(usize::MAX)));
+        }
+        let good = |u: Vec<f32>| {
+            let u = mend(u, true, d);
+            let bad = tears(&u) + zc_core::fold_kinds(&u).0;
+            if bad > 0 {
+                Err(bad)
+            } else if zc_core::joined_ray_misses(&u) > zc_core::JOIN_RAY_MISSES {
+                Err(usize::MAX)
+            } else {
+                Ok(u)
+            }
+        };
+        let u = match good(u) {
+            Ok(u) => u,
+            Err(n) => return (v, Ok(Err(n))),
+        };
+        {
+            // то же тело на сетке 0.001, если и оно безупречно: вершины без
+            // округления стоят ближе микрона, и следующий перенос сдвигал их
+            // друг на друга (FINAL: копия, потом поворот на 90° — 19 загибов).
+            // Не безупречно — массив и зеркало берут без сетки: целое лучше загибов
+            // (shelf --wide 23200000). Больше JOIN_GRID_FOLDS загибов лечилки
+            // не снимали ни разу, а стоили до 90 с
+            let g: Vec<f32> = u.iter().map(|&x| q3(x as f64) as f32 + 0.0).collect();
+            let g = if zc_core::fold_kinds(&g).0 > JOIN_GRID_FOLDS { None } else { good(g).ok() };
+            return (v, if grid { g.map_or(Err(()), |g| Ok(Ok(g))) } else { Ok(Ok(g.unwrap_or(u))) });
+        }
+    };
+    let (v0, mut least) = if first {
+        let (v0, r) = attempt(0, None);
+        match r.ok()? {
+            Ok(u) => return Some(u),
+            Err(n) => (v0, n),
+        }
+    } else {
+        (mesh_volume(&zc_core::join_copies(&base, &part, &m, 0)?), 0)
+    };
+    // остальные — параллельно; берётся первая по порядку, как и подряд
+    let wave = |ks: &[u32]| -> Vec<_> {
+        std::thread::scope(|s| {
+            let hs: Vec<_> = ks.iter().map(|&k| { let a = &attempt; s.spawn(move || a(k, Some(v0)).1) }).collect();
+            hs.into_iter().map(|h| h.join().unwrap_or(Err(()))).collect()
+        })
+    };
+    for r in if first { wave(&[1, 2, 3]) } else { Vec::new() } {
+        // отказ при округлении копий — не конец: остальным оно не мешает
+        match r {
+            Ok(Ok(u)) => return Some(u),
+            Ok(Err(n)) => least = least.min(n),
+            Err(()) if grid => return None,
+            Err(()) => {}
+        }
+    }
+    if !extra || grid || least > JOIN_EXTRA_BAD {
+        return None;
+    }
+    JOIN_EXTRA.iter().find_map(|ks| wave(ks).into_iter().find_map(|r| r.ok()?.ok()))
+}
+
+/// шаг ключа вершины (`key_of`), мм, и куда отводить вершину, если место занято
+const KEY_STEP: f64 = 1e-3;
+const APART: [[i32; 3]; 13] = [[0, 0, 0], [1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1],
+    [2, 0, 0], [-2, 0, 0], [0, 2, 0], [0, -2, 0], [0, 0, 2], [0, 0, -2]];
+
+/// перенесённое тело без единого дефекта — первое из трёх (см. вызов), а нет
+/// такого — перенесённое без округления и починенное (mend, объём прежний:
+/// shelf --wide 22900003); None — не вышло ничего.
+/// Между ними — `apart`: разные вершины остаются разными. Две в доле микрона
+/// друг от друга после поворота попадали в один ключ, и сетка рвалась
+/// (shelf --wide 26100001, поворот на 90°); вторая отходит на шаг ключа.
+/// Щепка у порога площади после поворота перестаёт быть гранью и оставляет
+/// три открытых ребра — последней попыткой иглы режутся до всякой чистки
+fn moved_whole(pos: &[f32], m: &crate::xform::M4, d: &Doc) -> Option<Vec<f32>> {
+    let flip = crate::xform::det(m) < 0.0;
+    let at = |o: usize| [pos[o] as f64, pos[o + 1] as f64, pos[o + 2] as f64];
+    let mut one = std::collections::HashMap::new();
+    for o in (0..pos.len()).step_by(3) {
+        let p = at(o);
+        one.entry(zc_core::key_of(p[0], p[1], p[2])).or_insert(p);
+    }
+    let whole = |m: &[f32]| tears(m) == 0 && zc_core::fold_kinds(m).0 == 0;
+    let moved = |same: bool, round: bool| {
+        let mut out = Vec::with_capacity(pos.len());
+        for t in (0..pos.len()).step_by(9) {
+            for k in if flip { [0, 6, 3] } else { [0, 3, 6] } {
+                let p = at(t + k);
+                let p = if same { one[&zc_core::key_of(p[0], p[1], p[2])] } else { p };
+                out.extend(crate::xform::apply(m, p).map(|x| (if round { q3(x) } else { x }) as f32 + 0.0));
+            }
+        }
+        out
+    };
+    let apart = || {
+        let (mut to, mut busy) = (std::collections::HashMap::new(), std::collections::HashSet::new());
+        let mut out = Vec::with_capacity(pos.len());
+        for t in (0..pos.len()).step_by(9) {
+            for k in if flip { [0, 6, 3] } else { [0, 3, 6] } {
+                let p = at(t + k);
+                let key = zc_core::key_of(p[0], p[1], p[2]);
+                let q: [f32; 3] = *to.entry(key).or_insert_with(|| {
+                    let q = crate::xform::apply(m, one[&key]);
+                    let f = |s: [i32; 3]| [0, 1, 2].map(|i| (q[i] + s[i] as f64 * KEY_STEP) as f32 + 0.0);
+                    let free = |c: &[f32; 3], busy: &std::collections::HashSet<_>| !busy.contains(&zc_core::key_of(c[0] as f64, c[1] as f64, c[2] as f64));
+                    let r = APART.iter().map(|&s| f(s)).find(|c| free(c, &busy)).unwrap_or(f([0; 3]));
+                    busy.insert(zc_core::key_of(r[0] as f64, r[1] as f64, r[2] as f64));
+                    r
+                });
+                out.extend(q);
+            }
+        }
+        out
+    };
+    let mended = |m: Vec<f32>| Some(mend(m, true, d)).filter(|m| whole(m));
+    [(false, false), (true, false), (true, true)].into_iter().map(|(s, r)| moved(s, r)).find(|m| whole(m))
+        .or_else(|| Some(apart()).filter(|m| whole(m)))
+        .or_else(|| mended(moved(false, false)))
+        .or_else(|| mended(zc_core::resolve_needles(&apart())?))
+}
+
+/// `many` — массив: тело чинится после каждой копии (mend, NUDGES).
+/// `pin` — грани на плоскости зеркала остаются где были
+fn apply_body_transform(d: &mut Doc, tris: Option<Vec<usize>>, mats: &[crate::xform::M4], keep: bool, many: bool, pin: bool, extra: bool) -> Result<Vec<(&'static str, Json)>, String> {
+    let pos = d.mesh.clone();
+    let nt = pos.len() / 9;
+    if nt == 0 {
+        return Err("the model is empty".into());
+    }
+    let body: Vec<usize> = tris.unwrap_or_else(|| (0..nt).collect());
+    let mut in_body = vec![false; nt];
+    for &t in &body {
+        in_body[t] = true;
+    }
+    let v = |o: usize| [pos[o] as f64, pos[o + 1] as f64, pos[o + 2] as f64];
+    let mut cur: Vec<[V3; 3]> = (0..nt).filter(|&t| keep || !in_body[t]).map(|t| [v(t * 9), v(t * 9 + 3), v(t * 9 + 6)]).collect();
+    let v0 = mesh_volume(&pos);
+    let snap = d.snap();
+    let mut used_bool = false;
+    // массив: сначала все копии разом, с одним округлением в конце
+    // (join_copies); берём, только если тело вышло безупречным, иначе —
+    // копии по одной, как ниже. Зеркалу (pin = false) первые попытки
+    // уже не помогли в обычном проходе — ему только дополнительные
+    let whole = if many && (pin || extra) && zc_core::bool_engine() == "boolmesh" { join_whole(&pos, &body, &cur, mats, false, pin, extra, d) } else { None };
+    if let Some(w) = &whole {
+        cur = tris_of(w);
+        used_bool = true;
+        zc_core::note_boolmesh();
+    }
+    for m in if whole.is_some() { &[] } else { mats } {
+        // bodyTrisTransformed: через матрицу, до 0.001 мм и во float32, как
+        // сама модель (копия на оригинале иначе расходилась с ним на 2e-7 мм —
+        // двойные грани и щели); зеркало — обход наоборот
+        let flip = crate::xform::det(m) < 0.0;
+        let f = |x: f64| q3(x) as f32 as f64;
+        // заход 70: грань, лежащая на плоскости зеркала (все три вершины
+        // сдвигаются отражением меньше чем на 0.01 мм), остаётся где была —
+        // её отражение ложится на неё вершина в вершину, и булева склеивает.
+        // Иначе вершины грани, округлённые до 0.001 мм и не лежащие в одной
+        // плоскости, отражались с округлением мимо себя на 1…2 мкм, и вместо
+        // склейки выходила плёнка (final --seed 11 --first 18). Только
+        // такие грани: держать на месте любую вершину у плоскости нельзя —
+        // перекошенные рёбра, пересекающие плоскость, ломали булеву
+        // (зеркало FINAL по z = 26.3668: 6 открытых рёбер)
+        let key = |p: V3| ((p[0] + 0.0).to_bits(), (p[1] + 0.0).to_bits(), (p[2] + 0.0).to_bits());
+        let mut fixed: std::collections::HashSet<(u64, u64, u64)> = std::collections::HashSet::new();
+        if flip && pin {
+            for &t in &body {
+                let on = (0..3).all(|k| { let o = v(t * 9 + k * 3); let q = crate::xform::apply(m, o);
+                    let (dx, dy, dz) = (q[0] - o[0], q[1] - o[1], q[2] - o[2]); dx * dx + dy * dy + dz * dz < 1e-4 });
+                if on {
+                    for k in 0..3 { fixed.insert(key(v(t * 9 + k * 3))); }
+                }
+            }
+        }
+        let piece_at = |s: V3| -> Vec<[V3; 3]> { body.iter().map(|&t| {
+            let p: Vec<V3> = (0..3).map(|k| { let o = v(t * 9 + k * 3);
+                if fixed.contains(&key(o)) { return o; }
+                let q = crate::xform::apply(m, o); [f(q[0] + s[0]), f(q[1] + s[1]), f(q[2] + s[2])] }).collect();
+            if flip { [p[0], p[2], p[1]] } else { [p[0], p[1], p[2]] }
+        }).collect() };
+        let piece = piece_at([0.0; 3]);
+        // копию массива порвало округление до 0.001 при повороте (plate
+        // --wide --seed 19 --first 1: 20 разрывов) — тоже сначала починить
+        let piece = if many { tris_of(&mend(flat_of(&piece), false, d)) } else { piece };
+        let mut pb = crate::xform::Bx::empty();
+        for t in &piece {
+            for q in t {
+                pb.add(*q);
+            }
+        }
+        pb.expand(0.01);
+        if cur.iter().any(|t| tri_box(t).intersects(&pb)) {
+            used_bool = true;
+            if !many {
+                cur = union_tris(&cur, &piece)?;
+                continue;
+            }
+            // массив: следующую копию — только к целому телу. Булева
+            // оставляла 1–3 разрыва, следующая из-за них шла запасным
+            // движком, и к пятой копии рвалось всё (cylinder --wide
+            // --seed 9 --first 4: 0, 2, 16, 252 разрыва). Целое не трогаем
+            let score = |m: &[f32]| (tears(m), zc_core::fold_kinds(m).0);
+            let mut best = mend(flat_of(&union_tris(&cur, &piece)?), true, d);
+            let mut bs = score(&best);
+            // не починилось — копия коснулась тела ровно по ребру (на нём
+            // четыре грани, pyramid --wide --seed 16 --first 2) или легла
+            // гранью на грань: как у зеркала, сдвиг копии на микроны
+            let tries = if cur.len() + piece.len() > NUDGE_HEAVY { 8 } else { NUDGES.len() };
+            for (i, &s) in NUDGES[..tries].iter().enumerate() {
+                // зеркалу: восемь сдвигов не приблизили к целому — остальные
+                // не помогут (ring --wide --seed 28 --first 0: 20 с впустую)
+                if bs == (0, 0) || (!pin && i == 8 && bs.0 + bs.1 > 5) {
+                    break;
+                }
+                let p2 = tris_of(&mend(flat_of(&piece_at(s)), false, d));
+                let Ok(u) = union_tris(&cur, &p2) else { continue };
+                let u = mend(flat_of(&u), true, d);
+                let us = score(&u);
+                if us < bs {
+                    (best, bs) = (u, us);
+                }
+            }
+            cur = tris_of(&best);
+        } else {
+            cur.extend(piece);
+        }
+    }
+    if cur.is_empty() {
+        return Err("the result is empty".into());
+    }
+    // линии и жёсткие рёбра на теле: концы и середина лежат на его треугольниках
+    let mut bbox = crate::xform::body_box(&pos, &body);
+    bbox.expand(0.05);
+    let near = std::cell::OnceCell::new();
+    let on_body = |p: V3| bbox.contains(p) && near.get_or_init(|| crate::xform::OnTris::new(&pos, &mut body.iter().copied())).has(p);
+    let seg_on = |a: V3, b: V3| on_body(a) && on_body(b) && on_body(scale_v(add_v(a, b), 0.5));
+    let move_segs = |list: &Json| -> Json {
+        let Json::Arr(items) = list else { return list.clone() };
+        let mut out = Vec::new();
+        for s in items {
+            let Some((a, b)) = seg_pts(s) else {
+                out.push(s.clone());
+                continue;
+            };
+            let on = seg_on(a, b);
+            if !on || keep {
+                out.push(s.clone());
+            }
+            if on {
+                for m in if keep { mats } else { &mats[..1] } {
+                    out.push(seg_with(s, crate::xform::apply(m, a), crate::xform::apply(m, b)));
+                }
+            }
+        }
+        Json::Arr(out)
+    };
+    let new_guides = move_segs(&d.guides);
+    let new_hard = move_segs(&d.hard);
+    let (new_paints, new_surfs) = move_paints_surfs(d, &pos, &body, &in_body, mats, keep);
+    let arr: Vec<f32> = cur.iter().flat_map(|t| t.iter().flat_map(|q| [q[0] as f32, q[1] as f32, q[2] as f32])).collect();
+    d.push_undo(snap);
+    let mut m2 = arr.clone();
+    if let Some(c) = zc_core::cleanup_mesh(&m2) {
+        m2 = c;
+    }
+    let lock = d.lock();
+    m2 = settle(m2, used_bool, &lock);
     d.mesh = m2;
     // Загибы, которых до команды не было, — та же лестница лечилок, что у
     // импорта и выдавливания. Поворот на произвольный угол округляет точки
@@ -1807,6 +2100,35 @@ fn apply_body_transform(d: &mut Doc, tris: Option<Vec<usize>>, mats: &[crate::xf
     if folds1 > 0 && folds1 > zc_core::fold_kinds(&pos).0 {
         d.fold_gap0 = zc_core::fold_gap(&d.mesh);
         fix_folds(d);
+    }
+    // лечилки не вправе менять объём: shelf --wide теряла большую часть тела,
+    // а сетка без дыр сходила за целую. Лучше честные разрывы (их видит
+    // проверка после команды), чем другое тело
+    if !same_volume(mesh_volume(&arr), mesh_volume(&d.mesh)) {
+        d.mesh = arr;
+        d.fold_gap0 = None;
+    }
+    // простой перенос всего тела порвал его, хвосты не справились — везём
+    // иначе: без округления; точки одного ключа как одну (для сетки это одна
+    // вершина, а координаты у них чуть разные, и ключи после сдвига
+    // расходились); то же с округлением (grid --wide 17200002: 31 разрыв)
+    if !many && !keep && !used_bool && mats.len() == 1 && body.len() == nt && (tears(&d.mesh) > 0 || zc_core::fold_kinds(&d.mesh).0 > 0) {
+        if let Some(w) = moved_whole(&pos, &mats[0], d) {
+            d.mesh = w;
+            d.fold_gap0 = None;
+        }
+    }
+    // перенос или зеркало с копией так и остались с дефектами — соединить
+    // без промежуточного округления, как массив. Раньше их «лечили» ценой
+    // тела (sphere --wide 22500003: 50115 → 79502 мм³). Только когда хвосты
+    // не справились: такое тело хуже переносит следующий поворот (тест
+    // a_rotate_after_a_copy_leaves_no_folds_on_final)
+    if !many && keep && used_bool && zc_core::bool_engine() == "boolmesh" && (tears(&d.mesh) > 0 || zc_core::fold_kinds(&d.mesh).0 > 0) {
+        if let Some(w) = join_whole(&pos, &body, &tris_of(&pos), mats, crate::xform::det(&mats[0]) > 0.0, true, false, d) {
+            d.mesh = w;
+            d.fold_gap0 = None;
+            zc_core::note_boolmesh();
+        }
     }
     d.hard = new_hard;
     d.guides = new_guides;
@@ -1829,10 +2151,10 @@ fn move_paints_surfs(d: &Doc, pos: &[f32], body: &[usize], in_body: &[bool], mat
     let mut new_paints = Vec::new();
     if let Json::Arr(items) = &d.paints {
         let list = crate::paint::Paint::list(&d.paints);
-        let mut probe = None;
+        let probe = crate::paint::Finder::default();
         for (j, p) in items.iter().zip(list.iter()) {
             let (pp, nn) = p.pn();
-            let mine = crate::paint::face_of(pos, &mut probe, pp, nn).is_some_and(|u| in_body[u]);
+            let mine = crate::paint::face_of(pos, &probe, pp, nn).is_some_and(|u| in_body[u]);
             if !mine || keep {
                 new_paints.push(j.clone());
             }
@@ -1981,7 +2303,7 @@ fn mirror_body(d: &mut Doc, a: &Json) -> Result<Json, String> {
     let n = crate::solids::normalize(n);
     let p = snap_axis_plane(v3_arg(a, "plane_point")?, n, 2000.0);
     let m = crate::xform::mirror(p, n);
-    let mut r = apply_body_transform(d, body.clone(), &[m], mode == "join")?;
+    let mut r = apply_body_transform(d, body.clone(), &[m], mode == "join", false, true, false)?;
     // Копия легла гранью на грань оригинала (наклонная канавка FINAL,
     // плоскость под 30°: её стенки отражаются друг в друга). На наклонной
     // плоскости точки сетки 0.001 лежат вразброс ±0.5 мкм, булева оставляет
@@ -1997,23 +2319,48 @@ fn mirror_body(d: &mut Doc, a: &Json) -> Result<Json, String> {
             if f1 > zc_core::fold_kinds(&m0).0 {
                 let bad = |m: &[f32]| zc_core::open_edge_count(m) + zc_core::non_manifold_edge_count(m);
                 let mut best: Option<(usize, Doc, Vec<(&'static str, Json)>)> = None;
-                for sg in [1.0, -1.0] {
+                // обе стороны разом; берётся та же, что и подряд
+                let shift = |sg: f64| {
                     let p2 = [p[0] + sg * 0.001 * n[0], p[1] + sg * 0.001 * n[1], p[2] + sg * 0.001 * n[2]];
                     let mut d2 = d.clone();
                     drop_last(&mut d2);
                     d2.pushes -= 1;
-                    let Ok(r2) = apply_body_transform(&mut d2, body.clone(), &[crate::xform::mirror(p2, n)], true) else { continue };
+                    let r2 = apply_body_transform(&mut d2, body.clone(), &[crate::xform::mirror(p2, n)], true, false, true, false).ok()?;
+                    Some((d2, r2))
+                };
+                let sides = std::thread::scope(|s| {
+                    let h = s.spawn(|| shift(-1.0));
+                    let a = shift(1.0);
+                    [a, h.join().unwrap_or(None)]
+                });
+                for (d2, r2) in sides.into_iter().flatten() {
                     let f2 = zc_core::fold_kinds(&d2.mesh).0;
                     if f2 < best.as_ref().map_or(f1, |b| b.0) && bad(&d2.mesh) <= bad(&d.mesh) {
                         best = Some((f2, d2, r2));
                         if f2 == 0 {
-                            break; // вторую сторону не считаем
+                            break;
                         }
                     }
                 }
                 if let Some((_, d2, r2)) = best {
                     *d = d2;
                     r = r2;
+                }
+                // загибы остались — половины чинятся до и после булевой, как
+                // копии массива, и грани на плоскости отражаются вместе со
+                // всеми: закреплённые точки перекашивали соседние грани
+                // копии (pyramid --wide --seed 4 --first 0)
+                let f1 = zc_core::fold_kinds(&d.mesh).0;
+                if f1 > zc_core::fold_kinds(&m0).0 {
+                    let mut d2 = d.clone();
+                    drop_last(&mut d2);
+                    d2.pushes -= 1;
+                    if let Ok(r2) = apply_body_transform(&mut d2, body.clone(), &[m], true, true, false, f1 <= JOIN_EXTRA_BAD) {
+                        if zc_core::fold_kinds(&d2.mesh).0 < f1 && bad(&d2.mesh) <= bad(&d.mesh) {
+                            *d = d2;
+                            r = r2;
+                        }
+                    }
                 }
             }
         }
@@ -2069,7 +2416,7 @@ fn transform_body(d: &mut Doc, a: &Json) -> Result<Json, String> {
     } else {
         return Err("give move [dx, dy, dz], scale or rotate {axis, angle}".into());
     };
-    let mut r = apply_body_transform(d, body.clone(), &mats, copies > 0.0)?;
+    let mut r = apply_body_transform(d, body.clone(), &mats, copies > 0.0, mats.len() > 1, true, true)?;
     // Копия легла гранью ближе 0.01 мм к грани оригинала (конус и перенос
     // копией на FINAL: z 27.453 и 27.461): булева отдаёт тонкую воздушную
     // щель, и ступенька с мостиком между уровнями смотрят навстречу — загиб,
@@ -2135,7 +2482,7 @@ fn transform_body(d: &mut Doc, a: &Json) -> Result<Json, String> {
                         let mut d2 = d.clone();
                         drop_last(&mut d2);
                         d2.pushes -= 1;
-                        let Ok(r2) = apply_body_transform(&mut d2, body.clone(), &[m2], true) else { continue };
+                        let Ok(r2) = apply_body_transform(&mut d2, body.clone(), &[m2], true, false, true, false) else { continue };
                         let (b2, f2) = (bad(&d2.mesh), zc_core::fold_kinds(&d2.mesh).0);
                         let (bb, bf) = best.as_ref().map_or((b1, f1), |b| (b.0, b.1));
                         if b2 < bb || (b2 == bb && f2 < bf) {
@@ -2171,7 +2518,7 @@ fn pattern_body(d: &mut Doc, a: &Json) -> Result<Json, String> {
     }
     let mats = crate::xform::polar_matrices(v3_arg(a, "axis_point")?, n, &crate::xform::polar_angles(cnt, total));
     let body = body_at(d, a)?;
-    let r = apply_body_transform(d, body, &mats, true)?;
+    let r = apply_body_transform(d, body, &mats, true, true, true, true)?;
     Ok(bool_first(d, r))
 }
 
@@ -2324,7 +2671,8 @@ fn drop_air_guides_also(d: &mut Doc, prev: &[f32], also: &std::collections::Hash
         let was = crate::xform::FaceTester::new(prev);
         let mesh = d.mesh.clone();
         let nt = mesh.len() / 9;
-        let on_mesh = |q: V3| crate::xform::on_tris(&mesh, &mut (0..nt), q);
+        let near = std::cell::OnceCell::new();
+        let on_mesh = |q: V3| near.get_or_init(|| crate::xform::OnTris::new(&mesh, &mut (0..nt))).has(q);
         let mut keep = items.clone();
         for i in (0..items.len()).rev() {
             let Some((ga, gb)) = seg_pts(&items[i]) else { continue };
@@ -2728,7 +3076,7 @@ fn extrude_face(d: &mut Doc, a: &Json) -> Result<Json, String> {
                 let tt = if f == 1.0 { applied + applied.signum() * 0.05 } else { applied * f };
                 inside(crate::solids::adds(*s, n, tt)) == ins
             })
-        })
+        }) && !face::patch_walls_lean(&snap_pos, &tris, n, applied)
     };
     if applied == 0.0 {
         drop_last(d);
@@ -7088,6 +7436,40 @@ mod tests {
         assert_eq!((zc_core::open_edge_count(&d.mesh), zc_core::non_manifold_edge_count(&d.mesh)), (0, 0));
     }
     #[test]
+    fn a_right_angle_turn_of_a_copy_welds_the_hole_rims() {
+        // поворот на 90° тела из двух копий FINAL: ребро на четырёх
+        // треугольниках (final --seed 171 --first 13)
+        let path = format!("{}/tests/fixtures/bench_final.3mf", env!("CARGO_MANIFEST_DIR")).replace(std::path::MAIN_SEPARATOR, "/");
+        let mut d = Doc::empty(0);
+        import_3mf(&mut d, &Json::parse(&format!(r#"{{"path":"{}"}}"#, path)).unwrap()).unwrap();
+        for args in [r#"{"move":[2.22,0.11,0.9],"copies":1}"#, r#"{"rotate":{"axis":[0,0,1],"angle":90}}"#] {
+            let v0 = mesh_volume(&d.mesh);
+            transform_body(&mut d, &Json::parse(args).unwrap()).unwrap();
+            assert_eq!(zc_core::fold_kinds(&d.mesh).0, 0, "{args}");
+            assert_eq!((zc_core::open_edge_count(&d.mesh), zc_core::non_manifold_edge_count(&d.mesh)), (0, 0), "{args}");
+            if args.contains("rotate") {
+                assert!((mesh_volume(&d.mesh) - v0).abs() < 0.5, "поворот объёма не меняет: {v0} → {}", mesh_volume(&d.mesh));
+            }
+        }
+    }
+    #[test]
+    fn faces_share_one_edge_map() {
+        // карта рёбер одна на все грани (Ctx::eadj, Ctx::curved): область
+        // каждой грани та же, что со своей картой, — плоские и скругления
+        let j = |s: &str| Json::parse(s).unwrap();
+        let mut d = Doc::empty(0);
+        exec(&mut d, "new_shape", &j(r#"{"shape":"cylinder","size":40}"#)).unwrap();
+        exec(&mut d, "add_hole", &j(r#"{"point":[20,20,40],"normal":[0,0,1],"diameter":10,"depth":15}"#)).unwrap();
+        exec(&mut d, "bevel_outline", &j(r#"{"point":[5,20,40],"normal":[0,0,1],"size":2,"segments":4}"#)).unwrap();
+        let (gs, hard) = (guides_vec(&d), hard_vec(&d));
+        let ctx = || crate::paint::Ctx::new(&d.mesh, &gs, d.get("surfs"), &hard);
+        let shared = ctx();
+        assert!(!shared.surfs.is_empty());
+        for t in (0..d.mesh.len() / 9).step_by(5) {
+            assert_eq!(shared.region_at(t), ctx().region_at(t), "треугольник {t}");
+        }
+    }
+    #[test]
     fn a_moved_cone_is_not_doubled_by_a_rebuild() {
         // final --seed 156 --first 5 (полка): у старого проекта в снимке base
         // нет surfs, и повтор истории оставлял поверхности конца истории —
@@ -7110,5 +7492,376 @@ mod tests {
             edit_step(&mut d, &j(&format!(r#"{{"index":17,"args":{{"r2":{r2}}}}}"#))).unwrap();
         }
         assert_eq!(n(&d), n0);
+    }
+    /// цепочка команд (отказ — не сбой): в конце ни дыр, ни загибов
+    fn chain_stays_whole(chain: &[(&str, &str)]) {
+        let mut d = Doc::empty(0);
+        for (tool, args) in chain {
+            let mut j = Json::parse(args).unwrap();
+            let r = if *tool == "import_3mf" {
+                let p = j.get("path").and_then(|p| p.as_str()).unwrap().to_string();
+                j = Json::obj(vec![("path", Json::Str(format!("{}/{p}", env!("CARGO_MANIFEST_DIR")).replace('\\', "/")))]);
+                import_3mf(&mut d, &j)
+            } else {
+                exec(&mut d, tool, &j)
+            };
+            let m = &d.mesh;
+            assert_eq!((zc_core::open_edge_count(m), zc_core::non_manifold_edge_count(m), zc_core::fold_kinds(m).0), (0, 0, 0), "{tool} {args}: {:?}", r.err());
+        }
+    }
+    /// грань с наклонными стенками, вдавленная внутрь: тело срезается, а не
+    /// выворачивается (сдвинутая грань торчала сквозь стенки: 14933 мм³)
+    #[test]
+    fn a_pyramid_base_pushed_in_is_cut_off() {
+        let mut d = Doc::empty(0);
+        exec(&mut d, "new_shape", &Json::parse(r#"{"shape": "pyramid", "size": 40}"#).unwrap()).unwrap();
+        exec(&mut d, "extrude_face", &Json::parse(r#"{"point": [7.7717, 20.1685, 0.0], "normal": [0.0, 0.0, -1.0], "distance": -4}"#).unwrap()).unwrap();
+        let want = 40.0f64.powi(3) / 3.0 * 0.9f64.powi(3);
+        assert!((mesh_volume(&d.mesh) - want).abs() < 0.5, "{} вместо {want}", mesh_volume(&d.mesh));
+    }
+    #[test]
+    fn a_pattern_of_a_pyramid_pushed_base_a_stays_whole() {
+        // стресс --wide, pyramid 11600000
+        chain_stays_whole(&[
+            ("new_shape", r#"{"shape": "pyramid", "size": 40}"#),
+            ("extrude_face", r#"{"point": [7.7717, 20.1685, 0.0], "normal": [0.0, 0.0, -1.0], "distance": -4.01}"#),
+            ("transform_body", r#"{"move": [-3.99, 2.78, -1.31]}"#),
+            ("pattern_body", r#"{"axis_point": [5.0359, 26.9129, 16.7417], "axis": [-0.8944, 0.0, 0.4472], "count": 5, "angle": 360}"#),
+        ]);
+    }
+    #[test]
+    fn a_pattern_of_a_pyramid_pushed_side_stays_whole() {
+        // стресс --wide, pyramid 11600005
+        chain_stays_whole(&[
+            ("new_shape", r#"{"shape": "pyramid", "size": 40}"#),
+            ("extrude_face", r#"{"point": [27.0058, 29.2764, 21.4472], "normal": [0.0, 0.8944, 0.4472], "distance": -5.08}"#),
+            ("pattern_body", r#"{"axis_point": [26.8375, 6.8529, 13.7058], "axis": [0.0, -0.8944, 0.4472], "count": 5, "angle": 150}"#),
+        ]);
+    }
+    #[test]
+    fn a_pattern_of_a_pyramid_pushed_base_b_stays_whole() {
+        // стресс --wide, pyramid 11900003
+        chain_stays_whole(&[
+            ("new_shape", r#"{"shape": "pyramid", "size": 40}"#),
+            ("extrude_face", r#"{"point": [8.8715, 30.5164, 0.0], "normal": [0.0, 0.0, -1.0], "distance": -5.08}"#),
+            ("transform_body", r#"{"rotate": {"axis": [1, 0, 0], "angle": 180}}"#),
+            ("transform_body", r#"{"rotate": {"axis": [0, 0, 1], "angle": 90}}"#),
+            ("pattern_body", r#"{"axis_point": [3.4729, 6.7994, 34.9], "axis": [0.0, 0.0, 1.0], "count": 4, "angle": 90}"#),
+        ]);
+    }
+    #[test]
+    fn a_pattern_of_a_cylinder_stays_whole() {
+        // стресс --wide, cylinder 900004
+        chain_stays_whole(&[
+            ("new_shape", r#"{"shape": "cylinder", "size": 40}"#),
+            ("pattern_body", r#"{"axis_point": [13.109, -3.8674, 40.0], "axis": [0, 1, 0], "count": 5, "angle": 360}"#),
+        ]);
+    }
+    #[test]
+    fn a_pattern_of_a_plate_stays_whole() {
+        // стресс --wide, plate 1900001
+        chain_stays_whole(&[
+            ("import_3mf", r#"{"path": "tests/fixtures/bench_plate.3mf"}"#),
+            ("extrude_face", r#"{"point": [19.3788, 40.9014, 0.0], "normal": [0.0, -0.0, -1.0], "distance": -5.41}"#),
+            ("bevel_outline", r#"{"point": [10.8601, 181.2512, 0.0], "normal": [-0.0, -0.0, -1.0], "size": 0.45, "segments": 1}"#),
+            ("pattern_body", r#"{"axis_point": [13.9968, 18.8287, 0.6], "axis": [0.0, 0.0, 1.0], "count": 5, "angle": 90}"#),
+        ]);
+    }
+    #[test]
+    fn a_pattern_of_a_pyramid_edge_stays_whole() {
+        // стресс --wide, pyramid 1600002
+        chain_stays_whole(&[
+            ("new_shape", r#"{"shape": "pyramid", "size": 40}"#),
+            ("bevel_edges", r#"{"edges": "bottom_rim", "size": 1.28, "segments": 1}"#),
+            ("extrude_face", r#"{"point": [11.6617, 8.2594, 16.5194], "normal": [0.0, -0.8944, 0.4472], "distance": 5.3}"#),
+            ("extrude_face", r#"{"point": [38.8885, 9.4297, 2.224], "normal": [0.8944, 0.0, 0.4472], "distance": -1.88}"#),
+            ("shell_body", r#"{"thickness": 2.4, "open_faces": [{"point": [32.472, 4.3519, 16.6446], "normal": [0.9129, 0.1826, 0.3652]}]}"#),
+            ("pattern_body", r#"{"axis_point": [34.0224, 15.6585, 7.7074], "axis": [0.8944, 0.0, 0.4472], "count": 5, "angle": 90}"#),
+        ]);
+    }
+    #[test]
+    fn a_pattern_of_a_ring_stays_whole() {
+        // стресс --wide, ring 800000
+        chain_stays_whole(&[
+            ("new_shape", r#"{"shape": "cylinder", "size": 40, "height": 15}"#),
+            ("add_hole", r#"{"point": [20, 20, 15], "normal": [0, 0, 1], "diameter": 24, "depth": 15}"#),
+            ("bevel_outline", r#"{"point": [4, 20, 15], "normal": [0, 0, 1], "size": 1, "segments": 3, "outlines": "all"}"#),
+            ("pattern_body", r#"{"axis_point": [13.7257, 26.5536, 0.0], "axis": [0, 0, 1], "count": 4, "angle": 90}"#),
+            ("add_text", r#"{"text": "R8", "center": [8.9707, 49.274, 10.917], "normal": [-0.5555, 0.8315, 0.0], "height": 7.5, "depth": 0.34}"#),
+            ("extrude_face", r#"{"point": [2.611, 23.0498, 15.0], "normal": [0.0, 0.0, 1.0], "distance": 1.58}"#),
+            ("add_sweep", r#"{"path": [[11.5847, 45.6145, 2.0], [11.5847, 45.6145, -9.4741], [11.5847, 26.6663, -9.4741], [7.0016, 26.6663, -11.7657]], "radius": 2.89, "segments": 16, "operation": "join"}"#),
+            ("pattern_body", r#"{"axis_point": [13.7908, 51.8928, 16.8326], "axis": [0, 0, 1], "count": 2, "angle": 360}"#),
+        ]);
+    }
+    #[test]
+    fn a_pattern_of_a_pyramid_plane_stays_whole() {
+        // стресс --wide, pyramid 2000002
+        chain_stays_whole(&[
+            ("new_shape", r#"{"shape": "pyramid", "size": 40}"#),
+            ("lay_flat", r#"{"point": [18.6137, 7.899, 15.798], "normal": [0.0, -0.8944, 0.4472]}"#),
+            ("extrude_face", r#"{"point": [24.8276, 10.9275, 3.9578], "normal": [0.8944, -0.4, -0.2], "distance": 2.28}"#),
+            ("extrude_face", r#"{"point": [39.7222, 39.07, 15.5256], "normal": [-0.0, 0.8944, 0.4472], "distance": -4.74}"#),
+            ("shell_body", r#"{"thickness": 1.9, "open_faces": [{"point": [32.6827, 42.5653, -1.9746], "normal": [-0.0, 0.8944, 0.4472]}]}"#),
+            ("bevel_edges", r#"{"points": [[40.0, 37.8885, 17.8885]], "size": 0.56, "segments": 4}"#),
+            ("pattern_body", r#"{"axis_point": [12.0875, 12.3624, 13.6683], "axis": [0, 0, 1], "count": 5, "angle": 150}"#),
+        ]);
+    }
+    #[test]
+    fn a_pattern_of_a_box_stays_whole() {
+        // стресс --wide, box 5500005
+        chain_stays_whole(&[
+            ("new_shape", r#"{"shape": "cube", "size": 40}"#),
+            ("shell_body", r#"{"thickness": 2, "open_faces": [{"point": [20, 20, 40], "normal": [0, 0, 1]}]}"#),
+            ("cut_plane", r#"{"point": [33.4094, 4.5648, 2.0], "normal": [0, 0, -1]}"#),
+            ("lay_flat", r#"{"point": [1.3154, 7.4323, 40.0], "normal": [0.0, 0.0, 1.0]}"#),
+            ("add_text", r#"{"text": "R8", "center": [40.0, 33.8709, 33.8324], "normal": [1.0, 0.0, 0.0], "height": 6.4, "depth": 0.72}"#),
+            ("sweep_profile", r#"{"profile": [[4.7469, 38.2145, 2.3913], [3.3179, 38.2145, 2.3913], [3.3179, 36.7855, 2.3913], [4.7469, 36.7855, 2.3913]], "path": [[4.0324, 37.5, 2.3913], [4.0324, 37.5, 15.4802], [-0.9251, 37.5, 15.4802]], "operation": "cut"}"#),
+            ("add_text", r#"{"text": "ZC", "center": [30.8656, 0.0, 8.7339], "normal": [0.0, -1.0, 0.0], "height": 4.8, "depth": -0.48}"#),
+            ("pattern_body", r#"{"axis_point": [40.0, 3.7933, 19.9411], "axis": [0, 0, 1], "count": 4, "angle": 360}"#),
+        ]);
+    }
+    #[test]
+    fn a_mirror_of_a_pyramid_stays_whole() {
+        chain_stays_whole(&[
+            ("new_shape", r#"{"shape": "pyramid", "size": 40}"#),
+            ("loft_profiles", r#"{"profile_a": [[42.2174, 26.9224, 0.5], [42.2174, 19.6096, 0.5], [34.9046, 19.6096, 0.5], [34.9046, 26.9224, 0.5]], "profile_b": [[42.3634, 27.0684, -7.5393], [42.3634, 19.4636, -7.5393], [34.7586, 19.4636, -7.5393], [34.7586, 27.0684, -7.5393]], "operation": "cut"}"#),
+            ("cut_plane", r#"{"point": [23.1791, 37.2315, 5.537], "normal": [0, -1, 0]}"#),
+            ("mirror_body", r#"{"plane_point": [2.7654, 38.4402, 3.1196], "plane_normal": [0.0, 0.8944, 0.4472], "mode": "join"}"#),
+        ]);
+    }
+    #[test]
+    fn a_mirror_of_a_bracket_stays_whole() {
+        chain_stays_whole(&[
+            ("new_shape", r#"{"shape": "cube", "size": 40}"#),
+            ("loft_profiles", r#"{"profile_a": [[8, -1, 8], [41, -1, 8], [41, 41, 8], [8, 41, 8]], "profile_b": [[8, -1, 41], [41, -1, 41], [41, 41, 41], [8, 41, 41]], "operation": "cut"}"#),
+            ("add_hole", r#"{"point": [24, 12, 8], "normal": [0, 0, 1], "diameter": 5, "depth": 8}"#),
+            ("add_hole", r#"{"point": [24, 28, 8], "normal": [0, 0, 1], "diameter": 5, "depth": 8}"#),
+            ("bevel_edges", r#"{"points": [[8, 20, 8]], "size": 3, "segments": 6}"#),
+            ("bevel_edges", r#"{"edges": "all", "size": 0.31, "segments": 3}"#),
+            ("move_edge", r#"{"point": [12.584, 0.02, 7.775], "distance": 0.9, "end": "face"}"#),
+            ("mirror_body", r#"{"plane_point": [37.4979, 0.0, 2.6765], "plane_normal": [0, 1, 0], "mode": "join"}"#),
+        ]);
+    }
+    #[test]
+    fn a_mirror_of_a_gear_stays_whole() {
+        chain_stays_whole(&[
+            ("new_shape", r#"{"shape": "gear"}"#),
+            ("move_edge", r#"{"point": [-1.3615, 2.0965, 0.0], "distance": 0.73, "end": "straight"}"#),
+            ("lay_flat", r#"{"point": [5.3243, 5.0816, -0.3586], "normal": [0.0218, 0.0204, -0.9996]}"#),
+            ("cut_plane", r#"{"point": [-33.2915, 15.343, 2.4984], "normal": [0, -1, 0]}"#),
+            ("cut_through", r#"{"point": [5.2498, 15.343, 9.5288], "normal": [0.0, -1.0, 0.0]}"#),
+            ("bevel_edges", r#"{"edges": "vertical", "size": 0.31, "segments": 2}"#),
+            ("mirror_body", r#"{"plane_point": [-58.6101, 18.4638, 2.9877], "plane_normal": [0, 1, 0], "mode": "join"}"#),
+        ]);
+    }
+    #[test]
+    fn a_mirror_of_a_cube_stays_whole() {
+        chain_stays_whole(&[
+            ("new_shape", r#"{"shape": "cube", "size": 40}"#),
+            ("extrude_face", r#"{"point": [37.0598, 28.0789, 0.0], "normal": [0.0, 0.0, -1.0], "distance": 5.51}"#),
+            ("move_edge", r#"{"point": [20.0, 40.0, 40.0], "distance": 1.41, "end": "straight"}"#),
+            ("add_sweep", r#"{"path": [[2.0, 17.9183, 18.4418], [-9.4847, 17.9183, 18.4418], [-9.4847, 17.9183, -0.5276], [-11.4109, 14.0658, -0.5276]], "radius": 1.45, "segments": 16, "operation": "cut"}"#),
+            ("mirror_body", r#"{"plane_point": [13.9839, 40.612, 25.1668], "plane_normal": [0.0, 0.9997, -0.0243], "mode": "join"}"#),
+        ]);
+    }
+    /// массив соединяет копии разом: перенос после него не рвёт тело
+    #[test]
+    fn a_move_after_a_pattern_of_a_plate_stays_whole() {
+        // стресс --wide, plate 11200001: 18 разрывов и 6 загибов
+        chain_stays_whole(&[
+            ("import_3mf", r#"{"path": "tests/fixtures/bench_plate.3mf"}"#),
+            ("transform_body", r#"{"move": [-3.26, 4.2, -1.01], "copies": 1}"#),
+            ("pattern_body", r#"{"axis_point": [12.6982, 53.7863, 0.0], "axis": [0, 1, 0], "count": 4, "angle": 90}"#),
+            ("transform_body", r#"{"move": [0.27, 0.47, 2.32]}"#),
+        ]);
+    }
+    #[test]
+    fn two_patterns_of_a_plate_stay_whole() {
+        // стресс --wide, plate 12900002: 2 загиба и 98 с
+        chain_stays_whole(&[
+            ("import_3mf", r#"{"path": "tests/fixtures/bench_plate.3mf"}"#),
+            ("transform_body", r#"{"move": [-0.87, -4.12, -2.58]}"#),
+            ("lay_flat", r#"{"point": [5.0053, 25.8593, -1.98], "normal": [0.0, 0.0, 1.0]}"#),
+            ("pattern_body", r#"{"axis_point": [20.3473, 146.1367, 0.4], "axis": [0.0, 0.0, -1.0], "count": 4, "angle": 150}"#),
+            ("pattern_body", r#"{"axis_point": [-60.6063, 92.5594, 1.0], "axis": [0, 0, 1], "count": 4, "angle": 360}"#),
+        ]);
+    }
+    /// стенка копии легла на стенку тела с разницей в микрон — копия
+    /// сдвигается в другую сторону (JOIN_EXTRA)
+    #[test]
+    fn a_pattern_of_a_mirrored_plate_has_no_films() {
+        // стресс --wide, plate 21200002: 2 загиба и 100 с
+        chain_stays_whole(&[
+            ("import_3mf", r#"{"path": "tests/fixtures/bench_plate.3mf"}"#),
+            ("mirror_body", r#"{"plane_point": [10.143, 112.6926, 0.8013], "plane_normal": [1, 0, 0], "mode": "join"}"#),
+            ("pattern_body", r#"{"axis_point": [2.3507, 61.6647, 0.0], "axis": [0.0, 0.0, -1.0], "count": 5, "angle": 150}"#),
+        ]);
+    }
+    /// карман, ушедший за дно полости, — отказ, а не тело, проходящее сквозь
+    /// себя (потом зеркало и перенос давали на нём загибы)
+    #[test]
+    fn a_shell_whose_walls_collide_is_refused() {
+        // стресс --wide: pyramid 16500000 и ring 22200003
+        for chain in [
+            &[
+                ("new_shape", r#"{"shape": "pyramid", "size": 40}"#),
+                ("add_hole", r#"{"point": [16.3914, 2.5052, 5.0104], "normal": [0.0, -0.8944, 0.4472], "diameter": 4.2, "depth": 5.4}"#),
+                ("shell_body", r#"{"thickness": 0.9}"#),
+            ][..],
+            &[
+                ("new_shape", r#"{"shape": "cylinder", "size": 40, "height": 15}"#),
+                ("add_hole", r#"{"point": [20, 20, 15], "normal": [0, 0, 1], "diameter": 24, "depth": 15}"#),
+                ("bevel_outline", r#"{"point": [4, 20, 15], "normal": [0, 0, 1], "size": 1, "segments": 3, "outlines": "all"}"#),
+                ("extrude_face", r#"{"point": [14.6979, 39.2758, 1.7359], "normal": [-0.3214, 0.9469, 0.0], "distance": -1.72}"#),
+                ("shell_body", r#"{"thickness": 2.2}"#),
+            ][..],
+        ] {
+            let mut d = Doc::empty(0);
+            let (last, rest) = chain.split_last().unwrap();
+            for (t, a) in rest {
+                exec(&mut d, t, &Json::parse(a).unwrap()).unwrap();
+            }
+            let before = d.mesh.clone();
+            let e = exec(&mut d, last.0, &Json::parse(last.1).unwrap()).err().expect("стенки столкнулись");
+            assert!(e.contains("collides with another wall"), "{e}");
+            assert!(d.mesh == before);
+        }
+    }
+    /// соседние вершины и щепка у порога площади переживают поворот на 90°
+    #[test]
+    fn a_right_turn_of_a_patterned_shelf_stays_whole() {
+        // стресс --wide, shelf 26100001: 1 открытое ребро и 2 немногообразных
+        chain_stays_whole(&[
+            ("import_3mf", r#"{"path": "tests/fixtures/bench_shelf.3mf"}"#),
+            ("pattern_body", r#"{"axis_point": [56.7741, 19.7872, 65.5947], "axis": [0, 1, 0], "count": 4, "angle": 360}"#),
+            ("transform_body", r#"{"rotate": {"axis": [1, 0, 0], "angle": 180}}"#),
+            ("transform_body", r#"{"rotate": {"axis": [0, 0, 1], "angle": 90}}"#),
+        ]);
+    }
+    /// целое тело, которое портится на сетке 0.001, берётся зеркалом без неё
+    #[test]
+    fn a_mirror_of_a_patterned_shelf_has_no_folds() {
+        // стресс --wide, shelf 23200000: 4 загиба и 73 с
+        chain_stays_whole(&[
+            ("import_3mf", r#"{"path": "tests/fixtures/bench_shelf.3mf"}"#),
+            ("cut_plane", r#"{"point": [61.3885, 80.9781, 2.0], "normal": [0, 1, 0]}"#),
+            ("pattern_body", r#"{"axis_point": [107.1, 37.15, 32.5884], "axis": [0, 0, 1], "count": 4, "angle": 90}"#),
+            ("mirror_body", r#"{"plane_point": [85.2334, 10.4959, 27.9283], "plane_normal": [0.5, -0.866, 0.0], "mode": "join"}"#),
+        ]);
+    }
+    /// поворот полки с копией: дефекты неокруглённого тела чинятся, объём тот же
+    #[test]
+    fn a_rotate_of_a_patterned_shelf_stays_whole() {
+        // стресс --wide, shelf 22900003: 15 разрывов, 34 загиба
+        chain_stays_whole(&[
+            ("import_3mf", r#"{"path": "tests/fixtures/bench_shelf.3mf"}"#),
+            ("pattern_body", r#"{"axis_point": [31.3638, 217.8122, 0.0], "axis": [0.0, 0.0, -1.0], "count": 4, "angle": 90}"#),
+            ("extrude_face", r#"{"point": [77.6478, 27.8672, 0.0], "normal": [0.0, 0.0, -1.0], "distance": 3.64}"#),
+            ("transform_body", r#"{"move": [-1.48, 4.51, 1.19], "copies": 1}"#),
+            ("transform_body", r#"{"rotate": {"axis": [1, 0, 0], "angle": 30}}"#),
+        ]);
+    }
+    /// полый купол, три массива подряд: внутренняя оболочка на месте
+    #[test]
+    fn three_patterns_of_a_hollow_dome_keep_the_volume() {
+        let mut d = Doc::empty(0);
+        let mut v = 0.0;
+        for (tool, args) in [
+            ("new_shape", r#"{"shape": "sphere", "size": 40}"#),
+            ("cut_plane", r#"{"point": [20, 20, 20], "normal": [0, 0, -1]}"#),
+            ("shell_body", r#"{"thickness": 1.0}"#),
+            ("pattern_body", r#"{"axis_point": [25.0008, 36.3233, 28.5563], "axis": [0, 1, 0], "count": 4, "angle": 150}"#),
+            ("pattern_body", r#"{"axis_point": [39.5863, 12.326, 23.667], "axis": [0, 0, 1], "count": 2, "angle": 360}"#),
+            ("shell_body", r#"{"thickness": 0.9}"#),
+            ("pattern_body", r#"{"axis_point": [6.6057, 10.8518, 29.9321], "axis": [0.6826, 0.56, -0.4696], "count": 3, "angle": 90}"#),
+        ] {
+            let v0 = v;
+            let r = exec(&mut d, tool, &Json::parse(args).unwrap());
+            v = mesh_volume(&d.mesh);
+            if tool == "pattern_body" {
+                r.unwrap();
+                assert!(v > v0 && v < v0 * 4.0 && tears(&d.mesh) == 0, "{args}: {v0} -> {v}");
+            }
+        }
+        assert!((v - 66198.4).abs() < 1.0, "{v}");
+    }
+    /// перенос после двух массивов: округление рвало тело (31 разрыв)
+    #[test]
+    fn a_move_after_two_patterns_of_a_grid_stays_whole() {
+        // стресс --wide, grid 17200002
+        chain_stays_whole(&[
+            ("new_shape", r#"{"shape": "cube", "size": 40}"#),
+            ("cut_plane", r#"{"point": [20, 20, 6], "normal": [0, 0, 1]}"#),
+            ("add_hole", r#"{"point": [8, 8, 6], "normal": [0, 0, 1], "diameter": 6, "depth": 6}"#),
+            ("add_hole", r#"{"point": [8, 20, 6], "normal": [0, 0, 1], "diameter": 6, "depth": 6}"#),
+            ("add_hole", r#"{"point": [8, 32, 6], "normal": [0, 0, 1], "diameter": 6, "depth": 6}"#),
+            ("add_hole", r#"{"point": [20, 8, 6], "normal": [0, 0, 1], "diameter": 6, "depth": 6}"#),
+            ("add_hole", r#"{"point": [20, 20, 6], "normal": [0, 0, 1], "diameter": 6, "depth": 6}"#),
+            ("add_hole", r#"{"point": [20, 32, 6], "normal": [0, 0, 1], "diameter": 6, "depth": 6}"#),
+            ("add_hole", r#"{"point": [32, 8, 6], "normal": [0, 0, 1], "diameter": 6, "depth": 6}"#),
+            ("add_hole", r#"{"point": [32, 20, 6], "normal": [0, 0, 1], "diameter": 6, "depth": 6}"#),
+            ("add_hole", r#"{"point": [32, 32, 6], "normal": [0, 0, 1], "diameter": 6, "depth": 6}"#),
+            ("extrude_face", r#"{"point": [0.0, 13.6046, 0.8223], "normal": [-1.0, 0.0, 0.0], "distance": 2.77}"#),
+            ("pattern_body", r#"{"axis_point": [10.8529, -3.7951, 6.0], "axis": [0, 1, 0], "count": 5, "angle": 360}"#),
+            ("extrude_face", r#"{"point": [10.1765, 15.4654, 13.9077], "normal": [0.5882, 0.0005, 0.8087], "distance": -4.65}"#),
+            ("pattern_body", r#"{"axis_point": [15.8345, 11.8959, -9.3302], "axis": [0, 1, 0], "count": 5, "angle": 360}"#),
+            ("transform_body", r#"{"move": [-3.28, -1.9, -4.11]}"#),
+        ]);
+    }
+    #[test]
+    fn a_copy_of_a_hollow_sphere_keeps_the_volume() {
+        // стресс --wide, sphere 22500003: «лечилка» меняла объём
+        let mut d = Doc::empty(0);
+        for (tool, args) in [
+            ("new_shape", r#"{"shape": "sphere", "size": 40}"#),
+            ("shell_body", r#"{"thickness": 1.8, "open_faces": [{"point": [27.4709, 1.8016, 23.2674], "normal": [0.2889, -0.9524, 0.0975]}]}"#),
+            ("mirror_body", r#"{"plane_point": [26.8752, 19.238, 36.8096], "plane_normal": [-0.29, 0.0284, -0.9566], "mode": "flip"}"#),
+            ("pattern_body", r#"{"axis_point": [42.5653, 6.1003, 43.7783], "axis": [0, 0, 1], "count": 4, "angle": 90}"#),
+            ("transform_body", r#"{"move": [-0.24, 4.48, 4.53], "copies": 1}"#),
+        ] {
+            let _ = exec(&mut d, tool, &Json::parse(args).unwrap());
+        }
+        let v = mesh_volume(&d.mesh);
+        assert!((v - 50114.7).abs() < 2.0 && tears(&d.mesh) == 0 && zc_core::fold_kinds(&d.mesh).0 == 0, "{v}");
+    }
+    #[test]
+    fn a_copy_of_a_hollow_bracket_keeps_the_volume() {
+        // стресс --wide, bracket 21600000: «лечилка» меняла объём
+        let mut d = Doc::empty(0);
+        for (tool, args) in [
+            ("new_shape", r#"{"shape": "cube", "size": 40}"#),
+            ("loft_profiles", r#"{"profile_a": [[8, -1, 8], [41, -1, 8], [41, 41, 8], [8, 41, 8]], "profile_b": [[8, -1, 41], [41, -1, 41], [41, 41, 41], [8, 41, 41]], "operation": "cut"}"#),
+            ("add_hole", r#"{"point": [24, 12, 8], "normal": [0, 0, 1], "diameter": 5, "depth": 8}"#),
+            ("add_hole", r#"{"point": [24, 28, 8], "normal": [0, 0, 1], "diameter": 5, "depth": 8}"#),
+            ("bevel_edges", r#"{"points": [[8, 20, 8]], "size": 3, "segments": 6}"#),
+            ("shell_body", r#"{"thickness": 2.0, "open_faces": [{"point": [14.0834, 19.716, 8.0], "normal": [0.0, 0.0, 1.0]}]}"#),
+            ("pattern_body", r#"{"axis_point": [10.1043, 37.0086, 0.0], "axis": [0, 1, 0], "count": 5, "angle": 360}"#),
+            ("shell_body", r#"{"thickness": 2.3}"#),
+            ("pattern_body", r#"{"axis_point": [20.623, 16.2648, -7.3112], "axis": [0, 1, 0], "count": 5, "angle": 90}"#),
+            ("transform_body", r#"{"move": [4.48, -2.33, -4.25], "copies": 1}"#),
+        ] {
+            let _ = exec(&mut d, tool, &Json::parse(args).unwrap());
+        }
+        let v = mesh_volume(&d.mesh);
+        assert!((v - 209201.9).abs() < 20.0 && tears(&d.mesh) == 0 && zc_core::fold_kinds(&d.mesh).0 == 0, "{v}");
+    }
+    #[test]
+    fn a_move_of_a_mirrored_ring_keeps_the_volume() {
+        // стресс --wide, ring 22200000: «лечилка» меняла объём
+        let mut d = Doc::empty(0);
+        for (tool, args) in [
+            ("new_shape", r#"{"shape": "cylinder", "size": 40, "height": 15}"#),
+            ("add_hole", r#"{"point": [20, 20, 15], "normal": [0, 0, 1], "diameter": 24, "depth": 15}"#),
+            ("bevel_outline", r#"{"point": [4, 20, 15], "normal": [0, 0, 1], "size": 1, "segments": 3, "outlines": "all"}"#),
+            ("pattern_body", r#"{"axis_point": [29.3347, 2.3514, 5.8361], "axis": [0.4423, -0.8969, 0.0], "count": 3, "angle": 150}"#),
+            ("extrude_face", r#"{"point": [15.7065, 19.9055, 24.6023], "normal": [-0.8663, -0.4272, 0.2588], "distance": -5.14}"#),
+            ("mirror_body", r#"{"plane_point": [26.4338, 38.8917, 5.5263], "plane_normal": [0, 0, 1], "mode": "join"}"#),
+            ("shell_body", r#"{"thickness": 2.3, "open_faces": [{"point": [9.4121, 16.8607, 2.568], "normal": [0.835, 0.2419, 0.4942]}]}"#),
+            ("transform_body", r#"{"move": [2.81, -4.7, 0.5]}"#),
+        ] {
+            let _ = exec(&mut d, tool, &Json::parse(args).unwrap());
+        }
+        let v = mesh_volume(&d.mesh);
+        assert!((v - 30106.0).abs() < 2.0 && tears(&d.mesh) == 0 && zc_core::fold_kinds(&d.mesh).0 == 0, "{v}");
     }
 }

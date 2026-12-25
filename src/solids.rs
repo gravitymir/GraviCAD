@@ -769,9 +769,13 @@ fn closest_point(a: V3, b: V3, c: V3, p: V3) -> V3 {
 
 /// zcFaceAt(P, normal): треугольник под точкой (до 0.05 мм); -1 — нет
 pub fn face_at(mesh: &[f32], p: V3, normal: Option<V3>) -> Option<usize> {
+    face_among(mesh, &mut (0..mesh.len() / 9), p, normal)
+}
+/// то же среди данных треугольников (по возрастанию номера)
+pub fn face_among(mesh: &[f32], tris: &mut dyn Iterator<Item = usize>, p: V3, normal: Option<V3>) -> Option<usize> {
     let mut best = None;
     let mut best_d = 0.05;
-    for t in 0..mesh.len() / 9 {
+    for t in tris {
         let v = |o: usize| [mesh[o] as f64, mesh[o + 1] as f64, mesh[o + 2] as f64];
         let (a, b, c) = (v(t * 9), v(t * 9 + 3), v(t * 9 + 6));
         if 0.5 * length(cross(sub(c, b), sub(a, b))) < 1e-6 {

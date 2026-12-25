@@ -11,7 +11,8 @@
   BROKEN — стало больше открытых или немногообразных рёбер (тело испорчено);
   FOLDS  — стало больше загибов (изъянов: треугольник поверх соседа);
   честные тонкие клинья (thin_wedges) — не сбой, считаются в итоге отдельно;
-  SLOW   — операция дольше 20 с;
+  SLOW   — операция дольше 20 с (цепочка идёт дальше, остальные сбои её
+           обрывают);
   UNDO   — после отмены модель или круглые грани (round_faces) не те, что
            были до отменённой операции;
   EDIT   — edit_step поменял число шага и вернул его, а модель или круглые
@@ -23,7 +24,13 @@
 пропускается с криком: прогон по сетке прошлого прогона ничего не значит.
 Отказ команды (ошибка) — не сбой: инструмент честно сказал «нельзя».
 Каждый сбой печатается с моделью, зерном и всей цепочкой — повторить:
---models <модель> --first <прогон> --runs 1 (зерно 100016 — --first 16). Итог — exports/stress_report.json (сбои и отказы с текстом ошибки).
+--models <модель> --first <прогон> --runs 1 (зерно 100016 — --first 16;
+с --wide и --steps, если они были). Итог — exports/stress_report.json (сбои
+и отказы с текстом ошибки); --report — свой файл на каждое зерно.
+--wide — усиленный стресс: ещё модели (WIDE_MODELS), ещё операции
+(WIDE_KINDS: круговой массив, положить на грань, удалить шаг, фаска по
+смыслу рёбер, фаска краёв отверстий, труба) и цепочки по 6 шагов. Без него
+выбор операций прежний: старые зёрна повторяются.
 Только тестовый сервер (ZEROCAD_TEST=1)."""
 import argparse, json, math, os, random, struct, sys, time, urllib.request
 
@@ -31,12 +38,15 @@ ap = argparse.ArgumentParser()
 ap.add_argument('--url', default='http://127.0.0.1:9012/mcp')
 ap.add_argument('--runs', type=int, default=20)
 ap.add_argument('--first', type=int, default=0, help='начать с этого прогона (зерно seed*100000 + first)')
-ap.add_argument('--steps', type=int, default=3)
+ap.add_argument('--steps', type=int, default=0, help='шагов в цепочке; 0 — 3, с --wide 6')
 ap.add_argument('--seed', type=int, default=1)
-ap.add_argument('--models', default='cube,cylinder,gear,shelf,plate')
+ap.add_argument('--models', default='', help='через запятую; пусто — пять обычных, с --wide все')
 ap.add_argument('--ops', default='', help='только эти виды операций, через запятую (KINDS)')
+ap.add_argument('--wide', action='store_true', help='усиленный: больше моделей и операций, цепочки длиннее')
+ap.add_argument('--report', default='exports/stress_report.json', help='куда писать итог (от корня проекта)')
 ap.add_argument('--tab', action='store_true', help='во вкладке, а не в документе сервера')
 A = ap.parse_args()
+A.steps = A.steps or (6 if A.wide else 3)
 URL = A.url + ('' if A.tab else '?headless=1')
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -60,6 +70,36 @@ MODELS = {
     'plate': [('import_3mf', {'path': FIX + 'bench_plate.3mf'})],
     'final': [('import_3mf', {'path': FIX + 'bench_final.3mf'})],
 }
+
+
+def box(x0, y0, z0, x1, y1, z1, op):
+    sq = lambda z: [[x0, y0, z], [x1, y0, z], [x1, y1, z], [x0, y1, z]]
+    return 'loft_profiles', {'profile_a': sq(z0), 'profile_b': sq(z1), 'operation': op}
+
+
+def hole(x, y, z, d, depth):
+    return 'add_hole', {'point': [x, y, z], 'normal': [0, 0, 1], 'diameter': d, 'depth': depth}
+
+
+# Модели усиленного стресса: сфера и пирамида (кривые и косые грани), тонкие
+# стенки, вогнутый угол со скруглением, кольцо, купол, плитка с отверстиями.
+# Собираются командами, поэтому правка и удаление шага доходят и до них.
+WIDE_MODELS = {
+    'sphere': [('new_shape', {'shape': 'sphere', 'size': 40})],
+    'pyramid': [('new_shape', {'shape': 'pyramid', 'size': 40})],
+    'box': [('new_shape', {'shape': 'cube', 'size': 40}),
+            ('shell_body', {'thickness': 2, 'open_faces': [{'point': [20, 20, 40], 'normal': [0, 0, 1]}]})],
+    'bracket': [('new_shape', {'shape': 'cube', 'size': 40}), box(8, -1, 8, 41, 41, 41, 'cut'), hole(24, 12, 8, 5, 8), hole(24, 28, 8, 5, 8),
+                ('bevel_edges', {'points': [[8, 20, 8]], 'size': 3, 'segments': 6})],
+    'ring': [('new_shape', {'shape': 'cylinder', 'size': 40, 'height': 15}), hole(20, 20, 15, 24, 15),
+             ('bevel_outline', {'point': [4, 20, 15], 'normal': [0, 0, 1], 'size': 1, 'segments': 3, 'outlines': 'all'})],
+    'dome': [('new_shape', {'shape': 'sphere', 'size': 40}), ('cut_plane', {'point': [20, 20, 20], 'normal': [0, 0, -1]})],
+    'grid': [('new_shape', {'shape': 'cube', 'size': 40}), ('cut_plane', {'point': [20, 20, 6], 'normal': [0, 0, 1]})]
+            + [hole(x, y, 6, 6, 6) for x in (8, 20, 32) for y in (8, 20, 32)],
+}
+if not A.models:
+    A.models = 'cube,cylinder,gear,shelf,plate' + (',final,' + ','.join(WIDE_MODELS) if A.wide else '')
+MODELS.update(WIDE_MODELS)
 
 
 def mesh_now():
@@ -127,6 +167,11 @@ def at(p, *terms):
 
 KINDS = ['extrude', 'extrude', 'cut_through', 'hole', 'bevel_edges', 'bevel_outline', 'text', 'cut_plane', 'frustum',
          'shell', 'move_edge', 'mirror', 'transform', 'revolve', 'sweep', 'loft', 'undo', 'edit_step']
+WIDE_KINDS = ['pattern', 'lay_flat', 'delete_step', 'bevel_rim', 'bevel_holes', 'tube']
+if A.wide:
+    KINDS = KINDS + WIDE_KINDS
+HEAVY = 20000     # треугольников: тяжелее — без оболочки и массива
+TOO_BIG = 400000  # цепочка раздула сетку: дальше каждый шаг — минуты
 
 
 def random_op(T, rng):
@@ -138,8 +183,29 @@ def random_op(T, rng):
         return 'undo', {}
     if kind == 'edit_step':
         return 'edit_step', {}   # шаг и новое число выбирает цикл (по истории)
+    if kind == 'delete_step':
+        return 'delete_step', {}   # шаг выбирает цикл (по истории)
+    if kind == 'lay_flat':
+        return 'lay_flat', {'point': p, 'normal': n}
+    if kind == 'bevel_rim':
+        return 'bevel_edges', {'edges': rng.choice(['top_rim', 'bottom_rim', 'front_rim', 'left_rim', 'vertical', 'along_x', 'all']),
+                               'size': round(rng.uniform(0.3, 1.5), 2), 'segments': rng.randint(1, 4)}
+    if kind == 'bevel_holes':
+        return 'bevel_outline', {'point': p, 'normal': n, 'size': round(rng.uniform(0.2, 1), 2), 'segments': rng.randint(1, 3),
+                                 'outlines': rng.choice(['holes', 'all'])}
+    if kind == 'tube':
+        r0, l1, l2 = round(rng.uniform(0.8, 3), 2), rng.uniform(5, 20), rng.uniform(3, 12)
+        a = at(p, (n, -2))
+        b = at(p, (n, l1 / 2))
+        return 'add_sweep', {'path': [a, b, at(b, (u, l1)), at(b, (u, l1), (v, l2), (n, l2 / 2))], 'radius': r0, 'segments': 16,
+                             'operation': op}
+    if kind == 'pattern':
+        if len(T) <= HEAVY:
+            return 'pattern_body', {'axis_point': at(p, (u, rng.uniform(-10, 10))), 'axis': rng.choice([[0, 0, 1], [0, 1, 0], n]),
+                                    'count': rng.randint(2, 5), 'angle': rng.choice([360, 360, 90, 150])}
+        kind = 'transform'
     if kind == 'shell':
-        if len(T) > 20000:       # оболочка тяжёлой сетки — минуты, не стресс
+        if len(T) > HEAVY:       # оболочка тяжёлой сетки — минуты, не стресс
             kind = 'transform'
         else:
             a = {'thickness': round(rng.uniform(0.8, 3), 1)}
@@ -227,6 +293,12 @@ def edit_args(rng):
     return None
 
 
+def delete_args(rng):
+    """случайный шаг истории, кроме первого (он и есть модель)"""
+    ok = [st['index'] for st in call('get_history', {}).get('steps', []) if st.get('status') == 'ok']
+    return {'index': rng.choice(ok[1:])} if len(ok) > 1 else None
+
+
 fails, refusals, stats = [], [], {'ops': 0, 'refused': 0, 'ok': 0, 'wedges': 0, 'undo_checks': 0, 'edit_checks': 0, 'replay_drift': 0}
 setup_fails = []
 
@@ -243,13 +315,17 @@ def setup(m):
         r = call(t, a)
         if 'error' in r:
             return '%s %s: %s' % (t, json.dumps(a), r['error'])
+    h = state()['h']
+    if m in WIDE_MODELS and any(h[:3]):
+        return 'сама модель нездорова: open %d nm %d folds %d' % h[:3]
     return None
 
 
 for m in A.models.split(','):
     for run in range(A.first, A.first + A.runs):
         seed = A.seed * 100000 + run
-        rng = random.Random(seed)
+        # с --wide у каждой модели свои операции; без него — общие, как раньше
+        rng = random.Random('%s %d' % (m, seed) if A.wide else seed)
         bad = setup(m)
         if bad:
             print('!! %s: model setup failed, model skipped -- %s' % (m, bad), flush=True)
@@ -258,7 +334,7 @@ for m in A.models.split(','):
         chain, prints = [], []   # prints — отпечаток до каждой удачной операции
         for step in range(A.steps):
             T = mesh_now()
-            if not T:
+            if not T or len(T) > TOO_BIG:
                 break
             s0 = state()
             tool, args = random_op(T, rng)
@@ -269,6 +345,10 @@ for m in A.models.split(','):
                     continue
                 args = {'index': e[0], 'args': {e[1]: e[3]}}
                 back = {'index': e[0], 'args': {e[1]: e[2]}}
+            if tool == 'delete_step':
+                args = delete_args(rng)
+                if not args:
+                    continue
             t0 = time.time()
             r = call(tool, args)
             dt = time.time() - t0
@@ -287,8 +367,7 @@ for m in A.models.split(','):
                 what.append('BROKEN open %d->%d nm %d->%d' % (h0[0], h1[0], h0[1], h1[1]))
             if h1[2] > h0[2]:
                 what.append('FOLDS %d->%d' % (h0[2], h1[2]))
-            if dt > 20:
-                what.append('SLOW %.0f s' % dt)
+            slow = ['SLOW %.0f s' % dt] if dt > 20 else []
             if h1[3] > h0[3]:
                 stats['wedges'] += 1  # операция дала честный тонкий клин
             # отмена: модель и круглые грани — ровно как до прошлой операции
@@ -326,15 +405,22 @@ for m in A.models.split(','):
                             json.dumps(s0['print'])[:160], json.dumps(s2['print'])[:160], json.dumps(s3['print'])[:160]))
                     else:
                         stats['replay_drift'] += 1
+            bad = bool(what)
+            what += slow
             if what:
                 f = {'model': m, 'seed': seed, 'step': step, 'what': what, 'chain': list(chain), 'time': round(dt, 1)}
                 fails.append(f)
                 print('%-8s seed %d step %d  %s  %s %s' % (m, seed, step, '; '.join(what), tool, json.dumps(args)[:300]), flush=True)
+            if bad:
                 break
             stats['ok'] += 1
     print('# %s done: %s, fails so far %d' % (m, json.dumps(stats), len(fails)), flush=True)
 
-json.dump({'stats': stats, 'fails': fails, 'refusals': refusals, 'setup_fails': setup_fails}, open(os.path.join(ROOT, 'exports', 'stress_report.json'), 'w'), indent=1)
+json.dump({'stats': stats, 'fails': fails, 'refusals': refusals, 'setup_fails': setup_fails}, open(os.path.join(ROOT, A.report), 'w'), indent=1)
+by_tool = {}
+for f in refusals:
+    by_tool[f['tool']] = by_tool.get(f['tool'], 0) + 1
+print('refused by tool: ' + ', '.join('%s %d' % kv for kv in sorted(by_tool.items(), key=lambda kv: -kv[1])), flush=True)
 for sf in setup_fails:
     print('!! model %s was NOT tested: %s' % (sf['model'], sf['error']), flush=True)
 print('ops %d, ok %d, refused %d, thin wedges %d, undo checks %d, edit checks %d (model != its history %d), fails %d (BROKEN %d)' % (

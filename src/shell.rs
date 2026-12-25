@@ -296,6 +296,58 @@ fn polygon_with_holes(outer: &[V3], holes: &[Vec<V3>], n: V3) -> Result<(Vec<Tri
     Ok((out, want, got))
 }
 
+/// Насколько ребро должно уйти за чужую грань, чтобы это считалось
+/// столкновением стенок, мм
+const COLLIDE: f64 = 1e-3;
+
+/// selfCross(tris): поверхность проходит сквозь себя — ребро, концы которого
+/// лежат по разные стороны треугольника дальше `COLLIDE`, идёт через него.
+/// Контуры граней полости проверены каждый в своей плоскости, а дно кармана
+/// могло уйти за чужую стенку (stress --wide pyramid 16500000: на 1.2 мм).
+fn self_cross(tris: &[Tri]) -> bool {
+    let bx: Vec<[f64; 6]> = tris
+        .iter()
+        .map(|t| {
+            let lo = |i: usize| mn(mn(t[0][i], t[1][i]), t[2][i]);
+            let hi = |i: usize| mx(mx(t[0][i], t[1][i]), t[2][i]);
+            [lo(0), hi(0), lo(1), hi(1), lo(2), hi(2)]
+        })
+        .collect();
+    let through = |e: &Tri, t: &Tri| {
+        let n = cross(sub(t[1], t[0]), sub(t[2], t[0]));
+        let l = length(n);
+        if l < 1e-9 {
+            return false;
+        }
+        let d = [dot(sub(e[0], t[0]), n) / l, dot(sub(e[1], t[0]), n) / l, dot(sub(e[2], t[0]), n) / l];
+        (0..3).any(|i| {
+            let (a, b, da, db) = (e[i], e[(i + 1) % 3], d[i], d[(i + 1) % 3]);
+            if !((da > COLLIDE && db < -COLLIDE) || (da < -COLLIDE && db > COLLIDE)) {
+                return false;
+            }
+            let x = add(a, scale(sub(b, a), da / (da - db)));
+            (0..3).all(|j| dot(cross(sub(t[(j + 1) % 3], t[j]), sub(x, t[j])), n) >= 0.0)
+        })
+    };
+    let mut ord: Vec<usize> = (0..tris.len()).collect();
+    ord.sort_by(|&a, &b| bx[a][0].partial_cmp(&bx[b][0]).unwrap_or(std::cmp::Ordering::Equal));
+    for (i, &a) in ord.iter().enumerate() {
+        for &b in &ord[i + 1..] {
+            let (p, q) = (&bx[a], &bx[b]);
+            if q[0] > p[1] {
+                break;
+            }
+            if p[3] < q[2] || q[3] < p[2] || p[5] < q[4] || q[5] < p[4] {
+                continue;
+            }
+            if through(&tris[a], &tris[b]) || through(&tris[b], &tris[a]) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// shellInnerTris(pos, tris, open, t, ext): внутреннее тело оболочки
 pub fn inner_tris(pos: &[f32], tris: &[usize], open: &[usize], t: f64, ext: f64) -> Result<Vec<Tri>, String> {
     let open_set: HashSet<usize> = open.iter().copied().collect();
@@ -703,6 +755,9 @@ pub fn inner_tris(pos: &[f32], tris: &[usize], open: &[usize], t: f64, ext: f64)
     }
     if !(vol > 1e-3) {
         return Err(format!("the wall of {ts} mm is thicker than half of the body — no room inside"));
+    }
+    if self_cross(&out) {
+        return Err(too_thick());
     }
     Ok(out)
 }
