@@ -1940,9 +1940,23 @@ fn moved_whole(pos: &[f32], m: &crate::xform::M4, d: &Doc) -> Option<Vec<f32>> {
         .or_else(|| mended(zc_core::resolve_needles(&apart())?))
 }
 
+/// тело с копией осталось с дефектами — соединить без промежуточного
+/// округления (join_whole); true — вышло целым и принято
+fn join_tail(d: &mut Doc, pos: &[f32], body: &[usize], mats: &[crate::xform::M4]) -> bool {
+    if zc_core::bool_engine() != "boolmesh" || (tears(&d.mesh) == 0 && zc_core::fold_kinds(&d.mesh).0 == 0) {
+        return false;
+    }
+    let Some(w) = join_whole(pos, body, &tris_of(pos), mats, crate::xform::det(&mats[0]) > 0.0, true, false, d) else { return false };
+    d.mesh = w;
+    d.fold_gap0 = None;
+    zc_core::note_boolmesh();
+    true
+}
+
 /// `many` — массив: тело чинится после каждой копии (mend, NUDGES).
-/// `pin` — грани на плоскости зеркала остаются где были
-fn apply_body_transform(d: &mut Doc, tris: Option<Vec<usize>>, mats: &[crate::xform::M4], keep: bool, many: bool, pin: bool, extra: bool) -> Result<Vec<(&'static str, Json)>, String> {
+/// `pin` — грани на плоскости зеркала остаются где были.
+/// `join` — тело с дефектами соединить заново целиком (join_tail)
+fn apply_body_transform(d: &mut Doc, tris: Option<Vec<usize>>, mats: &[crate::xform::M4], keep: bool, many: bool, pin: bool, extra: bool, join: bool) -> Result<Vec<(&'static str, Json)>, String> {
     let pos = d.mesh.clone();
     let nt = pos.len() / 9;
     if nt == 0 {
@@ -2123,12 +2137,8 @@ fn apply_body_transform(d: &mut Doc, tris: Option<Vec<usize>>, mats: &[crate::xf
     // тела (sphere --wide 22500003: 50115 → 79502 мм³). Только когда хвосты
     // не справились: такое тело хуже переносит следующий поворот (тест
     // a_rotate_after_a_copy_leaves_no_folds_on_final)
-    if !many && keep && used_bool && zc_core::bool_engine() == "boolmesh" && (tears(&d.mesh) > 0 || zc_core::fold_kinds(&d.mesh).0 > 0) {
-        if let Some(w) = join_whole(&pos, &body, &tris_of(&pos), mats, crate::xform::det(&mats[0]) > 0.0, true, false, d) {
-            d.mesh = w;
-            d.fold_gap0 = None;
-            zc_core::note_boolmesh();
-        }
+    if join && !many && keep && used_bool {
+        join_tail(d, &pos, &body, mats);
     }
     d.hard = new_hard;
     d.guides = new_guides;
@@ -2303,7 +2313,7 @@ fn mirror_body(d: &mut Doc, a: &Json) -> Result<Json, String> {
     let n = crate::solids::normalize(n);
     let p = snap_axis_plane(v3_arg(a, "plane_point")?, n, 2000.0);
     let m = crate::xform::mirror(p, n);
-    let mut r = apply_body_transform(d, body.clone(), &[m], mode == "join", false, true, false)?;
+    let mut r = apply_body_transform(d, body.clone(), &[m], mode == "join", false, true, false, true)?;
     // Копия легла гранью на грань оригинала (наклонная канавка FINAL,
     // плоскость под 30°: её стенки отражаются друг в друга). На наклонной
     // плоскости точки сетки 0.001 лежат вразброс ±0.5 мкм, булева оставляет
@@ -2325,7 +2335,7 @@ fn mirror_body(d: &mut Doc, a: &Json) -> Result<Json, String> {
                     let mut d2 = d.clone();
                     drop_last(&mut d2);
                     d2.pushes -= 1;
-                    let r2 = apply_body_transform(&mut d2, body.clone(), &[crate::xform::mirror(p2, n)], true, false, true, false).ok()?;
+                    let r2 = apply_body_transform(&mut d2, body.clone(), &[crate::xform::mirror(p2, n)], true, false, true, false, true).ok()?;
                     Some((d2, r2))
                 };
                 let sides = std::thread::scope(|s| {
@@ -2355,7 +2365,7 @@ fn mirror_body(d: &mut Doc, a: &Json) -> Result<Json, String> {
                     let mut d2 = d.clone();
                     drop_last(&mut d2);
                     d2.pushes -= 1;
-                    if let Ok(r2) = apply_body_transform(&mut d2, body.clone(), &[m], true, true, false, f1 <= JOIN_EXTRA_BAD) {
+                    if let Ok(r2) = apply_body_transform(&mut d2, body.clone(), &[m], true, true, false, f1 <= JOIN_EXTRA_BAD, true) {
                         if zc_core::fold_kinds(&d2.mesh).0 < f1 && bad(&d2.mesh) <= bad(&d.mesh) {
                             *d = d2;
                             r = r2;
@@ -2416,7 +2426,12 @@ fn transform_body(d: &mut Doc, a: &Json) -> Result<Json, String> {
     } else {
         return Err("give move [dx, dy, dz], scale or rotate {axis, angle}".into());
     };
-    let mut r = apply_body_transform(d, body.clone(), &mats, copies > 0.0, mats.len() > 1, true, true)?;
+    // перенос копией: сдвиг на щель (ниже) дешевле, чем соединять заново, и
+    // чаще помогает — join_tail после него и один раз. Раньше он шёл первым и
+    // повторялся в каждом сдвиге (gear --wide 22800003: 44 с, все впустую)
+    let slit = given("move") && copies == 1.0;
+    let g0 = d.guides.clone();
+    let mut r = apply_body_transform(d, body.clone(), &mats, copies > 0.0, mats.len() > 1, true, true, !slit)?;
     // Копия легла гранью ближе 0.01 мм к грани оригинала (конус и перенос
     // копией на FINAL: z 27.453 и 27.461): булева отдаёт тонкую воздушную
     // щель, и ступенька с мостиком между уровнями смотрят навстречу — загиб,
@@ -2425,7 +2440,7 @@ fn transform_body(d: &mut Doc, a: &Json) -> Result<Json, String> {
     // Сварка: копия сдвигается на эту щель (в обе стороны, округлено до
     // 0.001) и объединяется заново — грани совпадают, булева сливает их сама.
     // Берётся, только если загибов стало меньше, а дыр не прибавилось
-    if given("move") && copies == 1.0 {
+    if slit {
         let f1 = zc_core::fold_kinds(&d.mesh).0;
         let before = d.undo.last().map(|s| s.mesh.clone());
         // загибов нет, а дыры есть — лестница сняла загибы, но не дыры
@@ -2482,7 +2497,7 @@ fn transform_body(d: &mut Doc, a: &Json) -> Result<Json, String> {
                         let mut d2 = d.clone();
                         drop_last(&mut d2);
                         d2.pushes -= 1;
-                        let Ok(r2) = apply_body_transform(&mut d2, body.clone(), &[m2], true, false, true, false) else { continue };
+                        let Ok(r2) = apply_body_transform(&mut d2, body.clone(), &[m2], true, false, true, false, false) else { continue };
                         let (b2, f2) = (bad(&d2.mesh), zc_core::fold_kinds(&d2.mesh).0);
                         let (bb, bf) = best.as_ref().map_or((b1, f1), |b| (b.0, b.1));
                         if b2 < bb || (b2 == bb && f2 < bf) {
@@ -2497,6 +2512,17 @@ fn transform_body(d: &mut Doc, a: &Json) -> Result<Json, String> {
                         r = r2;
                     }
                 }
+            }
+            let list = body.unwrap_or(all);
+            // лечилки держатся линий исходной модели, как в apply_body_transform
+            // (и как во вкладке: там линии переезжают последними)
+            let moved = std::mem::replace(&mut d.guides, g0);
+            let whole = !d.last_bool.is_empty() && join_tail(d, &m0, &list, &mats);
+            d.guides = moved;
+            if whole {
+                d.last_bool = zc_core::last_bool_engine();
+                r = vec![("volume_change_mm3", Json::Num(fixed(mesh_volume(&d.mesh) - mesh_volume(&m0), 3)))];
+                r.extend(summary(d));
             }
         }
     }
@@ -2518,7 +2544,7 @@ fn pattern_body(d: &mut Doc, a: &Json) -> Result<Json, String> {
     }
     let mats = crate::xform::polar_matrices(v3_arg(a, "axis_point")?, n, &crate::xform::polar_angles(cnt, total));
     let body = body_at(d, a)?;
-    let r = apply_body_transform(d, body, &mats, true, true, true, true)?;
+    let r = apply_body_transform(d, body, &mats, true, true, true, true, true)?;
     Ok(bool_first(d, r))
 }
 

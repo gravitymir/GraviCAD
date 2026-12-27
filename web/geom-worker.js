@@ -24,7 +24,7 @@ function setMeshFromArray(f32){
 const V3 = (a, i) => new THREE.Vector3(a[i], a[i+1], a[i+2]);
 // функции ядра, которые правят текущую сетку без аргументов
 const MESH_CALLS = ['cleanupMesh', 'healTJunctions', 'healCracks', 'healAll', 'healAfterBool', 'tidySlivers',
-  'collapseCollinearVertices', 'healCoplanarOverlaps', 'removeInvertedShells', 'openEdgeCount', 'nonManifoldEdgeCount'];
+  'fixFolds', 'collapseCollinearVertices', 'healCoplanarOverlaps', 'removeInvertedShells', 'openEdgeCount', 'nonManifoldEdgeCount'];
 
 // задачи — строго по одной: загрузка Manifold ждёт, а общая сетка одна
 let geomQueue = Promise.resolve();
@@ -72,6 +72,11 @@ async function geomTask(m){
       if(!textEngraveCore(tris)){ postMessage({id: m.id, ret: {needPage: true}, engine: geomLastEngine}); return; }
       arr = mesh.geometry.attributes.position.array;
       if(arr === m.pos) arr = arr.slice();
+    } else if(m.fn === 'bodyMove'){
+      // перенос, зеркало, массив тела: job — body, mats, keep, many, retry
+      const J = m.job, r = bodyMoveBest(m.pos, Array.from(J.body), J.mats.map(e => new THREE.Matrix4().fromArray(e)), J.keep, J.many, J.retry);
+      arr = r.arr === m.pos ? r.arr.slice() : r.arr;
+      ret = {engine: r.engine, mats: r.mats.map(M => M.elements.slice())};
     } else if(MESH_CALLS.includes(m.fn)){
       ret = self[m.fn]();
       arr = mesh.geometry.attributes.position.array;

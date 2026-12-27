@@ -1050,6 +1050,22 @@ CHAINS = [
      ('transform_body', {'rotate': {'axis': [1, 0, 0], 'angle': 180}}),
      ('transform_body', {'rotate': {'axis': [0, 0, 1], 'angle': 90}}),
      ('get_state', {})],
+    # перенос копией: щель снимает сдвиг, соединять заново незачем
+    [('new_shape', {'shape': 'gear'}),
+     ('shell_body', {'thickness': 1.4, 'open_faces': [{'point': [-3.4059, 61.6312, 11.0], 'normal': [0.0, 0.0, 1.0]}]}),
+     ('transform_body', {'rotate': {'axis': [0, 0, 1], 'angle': 30}}),
+     ('transform_body', {'rotate': {'axis': [0, 1, 0], 'angle': 30}}),
+     ('mirror_body', {'plane_point': [-34.8776, 22.4326, 19.286], 'plane_normal': [0, 1, 0], 'mode': 'join'}),
+     ('transform_body', {'move': [-1.1, 0.51, 2.7], 'copies': 1}),
+     ('get_state', {})],
+    # перенос копией полки: сдвиг не помогает, тело соединяется заново
+    [('import_3mf', {'path': 'tests/fixtures/bench_shelf.3mf'}),
+     ('transform_body', {'move': [3.0, 2.6, -0.61], 'copies': 1}),
+     ('cut_plane', {'point': [110.1, 146.2119, 14.1296], 'normal': [1, 0, 0]}),
+     ('cut_plane', {'point': [2.0, 152.0043, 50.5863], 'normal': [0, -1, 0]}),
+     ('mirror_body', {'plane_point': [27.1122, 227.0, 58.899], 'plane_normal': [1, 0, 0], 'mode': 'join'}),
+     ('transform_body', {'move': [-0.34, 2.55, 4.95], 'copies': 1}),
+     ('get_state', {})],
 ]
 
 fails = 0
