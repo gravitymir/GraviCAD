@@ -44,3 +44,32 @@ test('boolmesh: zc_core.wasm = native, bit for bit', () => {
     assert.strictEqual(fnv(out), want[name].fnv, name + ' hash');
   }
 });
+
+// Сбой движка — ловушка wasm: булева отвечает null (считает другой движок),
+// а ядро заменяется чистым экземпляром и работает дальше
+test('a trap inside the engine is a refusal, and the core works after it', () => {
+  const {loadGeom} = require('./load.js');
+  const g = loadGeom();
+  g.ctx.__bytes = fs.readFileSync(path.join(ROOT, 'web', 'zc_core.wasm'));
+  const r = g.ev(`(() => {
+    GEOM_RUST = true; GEOM_BOOL_ENGINE = 'boolmesh';
+    geomCoreModule = new WebAssembly.Module(__bytes);
+    const good = new WebAssembly.Instance(geomCoreModule), trap = () => { throw new WebAssembly.RuntimeError('unreachable'); };
+    const bad = {exports: {...good.exports, zc_manifold_boolean: trap, zc_join_copies: trap}};
+    const cube = (o, s) => {
+      const v = i => new THREE.Vector3(o + (i & 1 ? s : 0), o + (i & 2 ? s : 0), o + (i & 4 ? s : 0)), out = [];
+      for(const q of [[0,2,3,1],[4,5,7,6],[0,1,5,4],[2,6,7,3],[0,4,6,2],[1,3,7,5]])
+        out.push([v(q[0]), v(q[1]), v(q[2])], [v(q[0]), v(q[2]), v(q[3])]);
+      return out;
+    };
+    const flat = T => T.flatMap(t => t.flatMap(v => [v.x, v.y, v.z]));
+    const a = cube(0, 10), b = cube(5, 10), M = new THREE.Matrix4().makeTranslation(5, 5, 5);
+    const res = [];
+    geomCore = bad; res.push(boolmeshBooleanOrNull(a, b, 'union') === null, geomCore !== bad);
+    res.push(boolmeshBooleanOrNull(a, b, 'union').length > 0);
+    geomCore = bad; res.push(joinCopiesOrNull(flat(a), flat(a), [M], 0) === null, geomCore !== bad);
+    res.push(joinCopiesOrNull(flat(a), flat(a), [M], 0).length > 0);
+    return res;
+  })()`);
+  assert.deepStrictEqual([...r], [true, true, true, true, true, true]);
+});

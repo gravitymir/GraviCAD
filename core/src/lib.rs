@@ -42,7 +42,7 @@ pub use earcut::triangulate_shape;
 pub use chord::{split_chords, split_mesh_by_chord};
 mod collinear;
 mod cracks;
-pub use cracks::{non_manifold_edge_count, boundary_loops, close_sliver_holes, drop_flap_slivers, heal_all, heal_all_keep_coplanar, heal_cracks, open_edge_count, remove_inverted_shells, weld_open_vertices};
+pub use cracks::{non_manifold_edge_count, turned_edge_count, boundary_loops, close_sliver_holes, drop_flap_slivers, heal_all, heal_all_keep_coplanar, heal_cracks, open_edge_count, remove_inverted_shells, weld_open_vertices};
 pub use collinear::{collapse_collinear_vertices, collapse_fold_ridges, refan_sliver_strips, weld_fold_vertices, weld_vertices, Protect};
 mod coplanar;
 pub use coplanar::heal_coplanar_overlaps;
@@ -1139,6 +1139,11 @@ mod ffi {
     #[unsafe(no_mangle)]
     pub extern "C" fn zc_non_manifold_edge_count() -> usize {
         IN.with(|b| super::non_manifold_edge_count(&b.borrow()))
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn zc_turned_edge_count() -> usize {
+        IN.with(|b| super::turned_edge_count(&b.borrow()))
     }
 
     // foldWindow: в OUT окно, следом остальное тело; zc_stat — длина окна.

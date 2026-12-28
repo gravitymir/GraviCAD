@@ -2441,6 +2441,24 @@ function openEdgeCount(){
   let n = 0; for(const c of cnt.values()) if(c === 1) n++;
   return n;
 }
+// turnedEdgeCount: рёбра ровно на двух треугольниках, которые обходят его в
+// одну сторону — один вывернут. Бит в бит с turned_edge_count (cracks.rs)
+function turnedEdgeCount(pos){
+  if(geomRustOn()) return geomCoreCall('zc_turned_edge_count', pos);
+  const cnt = new Map();
+  for(let o=0;o<pos.length;o+=9){
+    const k = [0, 3, 6].map(j => keyOf(pos[o+j], pos[o+j+1], pos[o+j+2]));
+    for(let e=0;e<3;e++){
+      const a = k[e], b = k[(e+1)%3];
+      if(a === b) continue;
+      const ek = a < b ? a+'|'+b : b+'|'+a;
+      let c = cnt.get(ek); if(!c) cnt.set(ek, c = [0, 0]);
+      c[0]++; c[1] += a < b ? 1 : -1;
+    }
+  }
+  let n = 0; for(const c of cnt.values()) if(c[0] === 2 && c[1] !== 0) n++;
+  return n;
+}
 // Лоскут-игла, прилипший к ребру: треугольник нулевой высоты, чья длинная
 // сторона — ребро, у которого уже три треугольника, а две короткие — ничьи.
 // Его рёбра рисовались обрывками у выреза. Лишний треугольник выбрасываем
@@ -3210,6 +3228,8 @@ function foldLadder(local){
       if(f >= f0) continue;
       const o = openEdgeCount(); if(o > o0) continue;
       const n = nonManifoldEdgeCount(); if(n > n0) continue;
+      // свеча не вправе вывернуть треугольник (как в fold_ladder)
+      const t = turnedEdgeCount(m); if(t > 0 && t > turnedEdgeCount(keep)) continue;
       const v = meshVolumeOf(m);
       if(Math.abs(v - v0) <= tol){ ok = true; got = [f, o, n, v]; break; }
       } finally { if(zcProfLog) zcProfLog.push([(local ? 'w' : 'b') + pass + ' check', Math.round(performance.now() - tc)]); }
@@ -3487,7 +3507,8 @@ function boolmeshBooleanOrNull(aTris, bTris, op){
   S[0] = nA;
   let i = 1;
   for(const T of [aTris, bTris]) for(const t of T) for(const v of t){ S[i++] = v.x; S[i++] = v.y; S[i++] = v.z; }
-  const len = X.zc_manifold_boolean(op === 'union' ? 0 : op === 'intersect' ? 2 : 1);
+  let len;
+  try{ len = X.zc_manifold_boolean(op === 'union' ? 0 : op === 'intersect' ? 2 : 1); }catch(err){ return geomCoreTrap(err); }
   const st = X.zc_stat();
   if(st !== 0 && st !== 2) return null;
   // 2 — boolmesh добавил загибов, и ядро посчитало точным движком
@@ -3507,7 +3528,8 @@ function joinCopiesOrNull(base, body, mats, attempt){
   S[0] = base.length; S[1] = body.length;
   S.set(base, 2); S.set(body, 2 + base.length);
   mats.forEach((M, i) => S.set(M.elements, 2 + base.length + body.length + i * 16));
-  const len = X.zc_join_copies(attempt);
+  let len;
+  try{ len = X.zc_join_copies(attempt); }catch(err){ return geomCoreTrap(err); }
   if(X.zc_stat() !== 0) return null;
   return new Float32Array(X.memory.buffer, X.zc_out(), len).slice();
 }
@@ -3536,16 +3558,23 @@ let GEOM_BOOL_ENGINE = 'exact';  // 'exact' — meshBoolean, 'boolmesh' — яд
 // функции, что здесь, бит в бит: healTJunctions, cleanupMesh и их общий
 // цикл healTJLoop. GEOM_RUST
 // включает его там, где оно загружено (geomCoreLoad); не загрузилось — JS
-let GEOM_RUST = false, geomCore = null, geomCoreLoading = null;
+let GEOM_RUST = false, geomCore = null, geomCoreLoading = null, geomCoreModule = null;
 function geomCoreLoad(){
   if(geomCore) return Promise.resolve(geomCore);
   if(!geomCoreLoading)
     geomCoreLoading = fetch('zc_core.wasm')
       .then(r => { if(!r.ok) throw new Error('zc_core.wasm: HTTP ' + r.status); return r.arrayBuffer(); })
       .then(b => WebAssembly.instantiate(b))
-      .then(w => { geomCore = w.instance; return geomCore; })
+      .then(w => { geomCoreModule = w.module; geomCore = w.instance; return geomCore; })
       .catch(err => { geomCoreLoading = null; throw err; });
   return geomCoreLoading;
+}
+// Сбой движка внутри ядра — ловушка wasm: отказ (null), как на сервере (engine
+// в manifold_bool.rs). Экземпляр после неё ненадёжен — берём чистый
+function geomCoreTrap(err){
+  console.warn('boolean engine failed:', err && err.message || err);
+  if(typeof geomCoreModule !== 'undefined' && geomCoreModule) geomCore = new WebAssembly.Instance(geomCoreModule);
+  return null;
 }
 // ядро включено и загружено (в тестах без браузера GEOM_RUST нет — JS)
 function geomRustOn(){
@@ -4063,14 +4092,54 @@ const PATTERN_NUDGES = [
   [0.002, 0, 0], [0, 0.002, 0], [0, 0, 0.002], [-0.002, 0, 0], [0, -0.002, 0], [0, 0, -0.002],
   [0.005, 0, 0], [0, 0.005, 0], [0, 0, 0.005], [-0.005, 0, 0], [0, -0.005, 0], [0, 0, -0.005]];
 const PATTERN_NUDGE_HEAVY = 20000;
+// щепка у порога площади после округления до f32 перестала быть гранью и
+// открыла три ребра: одна её вершина отходит на доли микрона, ключ прежний,
+// грани вокруг остаются гранями и смотрят туда же (бит в бит с lift_slivers
+// в doc.rs); exact — те же углы до округления; null — отводить нечего
+const LIFT_STEP = 1 / 65536;
+function liftSlivers(src, exact){
+  const out = src.slice();
+  const crs = (m, t) => {
+    const o = t * 9;
+    const ux = m[o+3]-m[o], uy = m[o+4]-m[o+1], uz = m[o+5]-m[o+2], vx = m[o+6]-m[o], vy = m[o+7]-m[o+1], vz = m[o+8]-m[o+2];
+    return [uy*vz - uz*vy, uz*vx - ux*vz, ux*vy - uy*vx];
+  };
+  const flat = n => Math.hypot(n[0], n[1], n[2]) < 1e-6;
+  const key = c => keyOf(out[c*3], out[c*3+1], out[c*3+2]);
+  const bad = [];
+  for(let t=0;t<out.length/9;t++) if(flat(crs(out, t)) && !flat(crs(exact, t))) bad.push(t);
+  if(!bad.length) return null;
+  const on = new Map();
+  for(const t of bad) for(let j=0;j<3;j++) on.set(key(t*3+j), []);
+  for(let c=0;c<out.length/3;c++){ const l = on.get(key(c)); if(l) l.push(c); }
+  const lift = t => {
+    for(let j=0;j<3;j++){
+      const o = (t*3+j)*3, p = [out[o], out[o+1], out[o+2]], k = key(t*3+j), around = on.get(k);
+      const old = around.map(c => [out[c*3], out[c*3+1], out[c*3+2]]);
+      for(let n=1;n<=4;n++) for(const s of APART.slice(1, 7)){
+        const q = p.map((x, i) => Math.fround(x + s[i]*n*LIFT_STEP));
+        if(keyOf(q[0], q[1], q[2]) !== k) continue;
+        for(const c of around) out.set(q, c*3);
+        if(around.every(c => {
+          const f = Math.floor(c / 3), a = crs(exact, f), b = crs(out, f);
+          return flat(a) || (!flat(b) && a[0]*b[0] + a[1]*b[1] + a[2]*b[2] > 0);
+        })) return;
+      }
+      around.forEach((c, i) => out.set(old[i], c*3));
+    }
+  };
+  for(const t of bad) if(flat(crs(out, t))) lift(t);
+  return out;
+}
 // перенесённое тело без единого дефекта — первое из трёх, а нет такого —
-// перенесённое без округления и починенное; оно и остаётся текущей сеткой;
-// false — не вышло ничего (бит в бит с moved_whole в doc.rs)
+// перенесённое без округления и починенное, хоть лучшее из них; оно и остаётся
+// текущей сеткой; false — не вышло ничего (бит в бит с moved_whole в doc.rs)
 const APART = [[0, 0, 0], [1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1],
   [2, 0, 0], [-2, 0, 0], [0, 2, 0], [0, -2, 0], [0, 0, 2], [0, 0, -2]];
 function movedWhole(pos, M){
   const flip = M.determinant() < 0, v = new THREE.Vector3(), one = new Map();
-  let raw = null;
+  const now = mesh.geometry.attributes.position.array;
+  let raw = null, best = null;
   for(let o=0;o<pos.length;o+=3){
     const k = keyOf(pos[o], pos[o+1], pos[o+2]);
     if(!one.has(k)) one.set(k, o);
@@ -4089,7 +4158,7 @@ function movedWhole(pos, M){
     if(openEdgeCount() + nonManifoldEdgeCount() === 0 && foldKinds(out)[0] === 0) return true;
   }
   // разные вершины остаются разными: попавшая на чужое место отходит на 1 мкм
-  const to = new Map(), busy = new Set(), ap = new Float32Array(pos.length);
+  const to = new Map(), busy = new Set(), ap = new Float32Array(pos.length), exact = new Float64Array(pos.length);
   let i = 0;
   for(let t=0;t<pos.length;t+=9) for(const k of flip ? [0, 6, 3] : [0, 3, 6]){
     const key = keyOf(pos[t+k], pos[t+k+1], pos[t+k+2]);
@@ -4099,28 +4168,47 @@ function movedWhole(pos, M){
       const f = s => [Math.fround(v.x + s[0]*0.001) + 0, Math.fround(v.y + s[1]*0.001) + 0, Math.fround(v.z + s[2]*0.001) + 0];
       q = APART.map(f).find(c => !busy.has(keyOf(c[0], c[1], c[2]))) || f([0, 0, 0]);
       busy.add(keyOf(q[0], q[1], q[2]));
+      q.exact = [v.x, v.y, v.z];
       to.set(key, q);
     }
+    exact.set(q.exact, i);
     ap[i++] = q[0]; ap[i++] = q[1]; ap[i++] = q[2];
   }
   setMeshFromArray(ap.slice());
   if(openEdgeCount() + nonManifoldEdgeCount() === 0 && foldKinds(ap)[0] === 0) return true;
   const mended = a => {
     const r = mendTris(trisOfArray(a), true);
-    if(r.s[0] !== 0 || r.s[1] !== 0) return false;
     const w = new Float32Array(r.list.length * 9);
     let j = 0;
     for(const t of r.list) for(const p of t){ w[j++] = p.x; w[j++] = p.y; w[j++] = p.z; }
+    if(r.s[0] !== 0 || r.s[1] !== 0){
+      if(!best || less(r.s, best.s)) best = {s: r.s, w};
+      return false;
+    }
     setMeshFromArray(w);
     return true;
   };
+  const less = (a, b) => a[0] < b[0] || (a[0] === b[0] && a[1] < b[1]);
+  const up = liftSlivers(ap, exact);
+  if(up){
+    setMeshFromArray(up.slice());
+    if(openEdgeCount() + nonManifoldEdgeCount() === 0 && foldKinds(up)[0] === 0) return true;
+    if(mended(up)) return true;
+  }
   if(mended(raw)) return true;
   const cut = geomRustOn() ? geomCoreRun('zc_resolve_needles', ap) : null;
-  return !!cut && mended(cut);
+  if(cut && mended(cut)) return true;
+  // целого не вышло — лучшее из починенных, если оно лучше нынешнего
+  if(!best) return false;
+  setMeshFromArray(now);
+  if(!less(best.s, [openEdgeCount() + nonManifoldEdgeCount(), foldKinds(now)[0]])) return false;
+  setMeshFromArray(best.w);
+  return true;
 }
 // все копии массива разом (joinCopiesOrNull); null — копии ничего не касаются
 // или тело вышло с дырами либо загибами (бит в бит с join_whole в doc.rs);
-// grid — годится только тело на сетке 0.001 (перенос копией)
+// grid — нужно тело на сетке 0.001 (перенос копией); целое без сетки (spare)
+// берётся, только если ни одна попытка на неё не легла
 const JOIN_GRID_FOLDS = 20, JOIN_EXTRA = [5, 7, 9, 17, 19, 4, 8, 11, 14, 18], JOIN_EXTRA_BAD = 10;
 function joinWhole(pos, body, cur, mats, grid = false, first = true, extra = false){ // first, extra — см. doc.rs
   if(!geomRustOn()) return null;
@@ -4143,7 +4231,7 @@ function joinWhole(pos, body, cur, mats, grid = false, first = true, extra = fal
   const base = new Float64Array(cur.length * 9);
   let o = 0;
   for(const t of cur) for(const p of t){ base[o++] = p.x; base[o++] = p.y; base[o++] = p.z; }
-  let v0 = null, least = Infinity;
+  let v0 = null, least = Infinity, spare = null;
   if(!first){
     const u = profT('bool', () => joinCopiesOrNull(base, part, mats, 0));
     if(!u) return null;
@@ -4151,9 +4239,9 @@ function joinWhole(pos, body, cur, mats, grid = false, first = true, extra = fal
     least = 0;
   }
   for(const k of [...(first ? [0, 1, 2, 3] : []), ...JOIN_EXTRA]){
-    if(k === JOIN_EXTRA[0] && (!extra || grid || least > JOIN_EXTRA_BAD)) return null;
+    if(k === JOIN_EXTRA[0] && (!extra || grid || least > JOIN_EXTRA_BAD)) return spare;
     const u = profT('bool', () => joinCopiesOrNull(base, part, mats, k));
-    if(!u){ if(grid || k === 0) return null; continue; }
+    if(!u){ if(k === 0) return null; continue; }
     const vol = meshVolumeOf(u);
     if(v0 === null) v0 = vol;
     if(!sameVolume(v0, vol)) continue;
@@ -4172,7 +4260,9 @@ function joinWhole(pos, body, cur, mats, grid = false, first = true, extra = fal
     // (больше JOIN_GRID_FOLDS загибов лечилки не снимали — берём без сетки)
     const gp = w.out.map(x => Math.fround(Math.round(x*1000) / 1000) + 0);
     const g = foldKinds(gp)[0] > JOIN_GRID_FOLDS ? null : good(gp);
-    return g && g.list ? g.list : grid ? null : w.list;
+    if(g && g.list) return g.list;
+    if(!grid || k === 0) return w.list;
+    spare = spare || w.list;
   }
   return null;
 }

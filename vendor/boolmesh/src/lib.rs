@@ -43,7 +43,7 @@ pub fn compute_boolean<S: Data>(
     let tol = mp.tol.max(mq.tol);
 
     let     b03 = boolean03(mp, mq, &op);
-    let mut b45 = boolean45(mp, mq, &b03, &op);
+    let mut b45 = boolean45(mp, mq, &b03, &op)?;
     let mut trg = triangulate(mp, mq, &b45, eps)?;
     let mut val = annotate(&mut trg.hs, &b45.ps, &trg.rs, mp, mq, eps);
 

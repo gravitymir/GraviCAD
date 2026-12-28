@@ -931,6 +931,13 @@ fn tidy_flat(ps: &mut [[f64; 3]], tris: &mut Vec<[usize; 3]>) {
     split_pinches(ps, tris);
 }
 
+/// boolmesh; сбой внутри него — отказ, как и негодный вход: считает другая
+/// попытка или точный движок. В wasm паника — ловушка, её ловит вкладка
+/// (geomCoreTrap в geom.js) с тем же итогом
+fn engine(a: &Manifold, b: &Manifold, op: OpType) -> Option<Manifold> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| compute_boolean(a, b, op))).ok()?.ok()
+}
+
 /// Булева boolmesh над двумя телами (треугольники по 9 чисел). `None` —
 /// вход не годится или boolmesh отказал; тогда считает `mesh_boolean`.
 /// Пустой результат (вычли всё) — `Some(пусто)`.
@@ -945,7 +952,7 @@ pub fn manifold_boolean(a: &[f64], b: &[f64], op: Op) -> Option<Vec<f32>> {
         Op::Subtract => OpType::Subtract,
         Op::Intersect => OpType::Intersect,
     };
-    let r = compute_boolean(&ma, &mb, ot).ok()?;
+    let r = engine(&ma, &mb, ot)?;
     let mut ps: Vec<[f64; 3]> = r.ps.iter().map(|p| [p.x, p.y, p.z]).collect();
     let mut tris: Vec<[usize; 3]> = r.hs.chunks_exact(3).map(|h| [h[0].tail, h[1].tail, h[2].tail]).collect();
     tidy_flat(&mut ps, &mut tris);
@@ -1096,7 +1103,7 @@ pub fn join_copies(base: &[f64], body: &[f64], mats: &[f64], attempt: u32) -> Op
         p.eps = p.eps.max(eps);
         let v = vol(&p);
         (lo, hi) = (lo.max(v), hi + v);
-        cur = compute_boolean(&cur, &p, OpType::Add).ok()?;
+        cur = engine(&cur, &p, OpType::Add)?;
     }
     let raw: Vec<f64> = cur.hs.iter().flat_map(|h| { let p = cur.ps[h.tail]; [p.x, p.y, p.z] }).collect();
     let miss = union_ray_misses(&all, &raw);
@@ -1361,6 +1368,34 @@ mod tests {
         let (_, e) = bool_auto(&cube(0.0, 0.0, 0.0, 10.0), &cube(5.0, 5.0, 5.0, 10.0), Op::Union).unwrap();
         assert_eq!(e, "boolmesh");
         assert!(!set_bool_engine("nope"));
+    }
+
+    /// Грань-игла (площадь 1e-13 при длине 29 мм): по её нормали отсев
+    /// решал, что ребро мимо, и терял настоящее пересечение — boolmesh падал
+    #[test]
+    fn a_needle_face_keeps_its_crossings() {
+        let tet = |a: [f64; 3], b: [f64; 3], c: [f64; 3], d: [f64; 3]| {
+            let e = |p: [f64; 3]| [p[0] - a[0], p[1] - a[1], p[2] - a[2]];
+            let (u, v, w) = (e(b), e(c), e(d));
+            let s = (u[1] * v[2] - u[2] * v[1]) * w[0] + (u[2] * v[0] - u[0] * v[2]) * w[1] + (u[0] * v[1] - u[1] * v[0]) * w[2];
+            let (b, c) = if s > 0.0 { (c, b) } else { (b, c) };
+            [a, b, c, a, d, b, b, d, c, c, d, a].concat()
+        };
+        let a = tet(
+            [111.53156660089172, 76.4137504291616, 60.74973339910827],
+            [107.68884145285948, 105.3856292483156, 64.59245854714051],
+            [108.43634255678623, 99.74991225949074, 63.84495744321376],
+            [120.0, 90.0, 80.0],
+        );
+        let b = tet([109.8256972, 96.3016648, 62.4556028], [108.1763963, 94.5756553, 64.1049037], [110.0, 96.0, 80.0], [115.0, 90.0, 80.0]);
+        for (x, y) in [(&a, &b), (&b, &a)] {
+            let u = manifold_boolean(x, y, Op::Union).expect("the union is taken");
+            assert_eq!(crate::open_edge_count(&u), 0);
+            let v = |m: &[f64]| vol32(&m.iter().map(|&x| x as f32).collect::<Vec<f32>>());
+            // у первого тетраэдра объёма почти нет — итог равен второму
+            let (vb, vu) = (v(&b), vol32(&u));
+            assert!(vb > 50.0 && (vu - vb).abs() < 0.5, "{vb} {vu}");
+        }
     }
 }
 

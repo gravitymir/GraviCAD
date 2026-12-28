@@ -1789,9 +1789,10 @@ const JOIN_EXTRA_BAD: usize = 10;
 /// у массива сразу за первыми, у зеркала отдельно и последними (сдвиг
 /// плоскости помогает чаще; plate --wide 24400000: 31 с → 54, когда они шли
 /// перед ним).
-/// `grid` — годится только тело на сетке 0.001: у переноса копией есть свои
-/// попытки (сварка щели), а тело без сетки рвёт следующий поворот (тест
-/// a_rotate_after_a_copy_leaves_no_folds_on_final)
+/// `grid` — нужно тело на сетке 0.001: без сетки его рвёт следующий поворот
+/// (тест a_rotate_after_a_copy_leaves_no_folds_on_final). Целое, но не
+/// легшее на сетку берётся, только если ни одна попытка на неё не легла:
+/// лучше рваного (shelf --wide 30600017: 8 разрывов и 16 загибов)
 fn join_whole(pos: &[f32], body: &[usize], cur: &[[V3; 3]], mats: &[crate::xform::M4], grid: bool, first: bool, extra: bool, d: &Doc) -> Option<Vec<f32>> {
     let part: Vec<[V3; 3]> = body.iter().map(|&t| [0, 3, 6].map(|k| { let o = t * 9 + k; [pos[o] as f64, pos[o + 1] as f64, pos[o + 2] as f64] })).collect();
     let mut seen: Vec<crate::xform::Bx> = cur.iter().map(tri_box).collect();
@@ -1816,7 +1817,8 @@ fn join_whole(pos: &[f32], body: &[usize], cur: &[[V3; 3]], mats: &[crate::xform
     let (base, part) = (fl(cur), fl(&part));
     // Ok(Err(n)) — попытка не годится, n дефектов; Err — вход не годится
     // вовсе. Объём сверяется с первой попыткой
-    let attempt = |k: u32, v0: Option<f64>| -> (f64, Result<Result<Vec<f32>, usize>, ()>) {
+    // Второе у готового тела — легло ли оно на сетку, если её просили
+    let attempt = |k: u32, v0: Option<f64>| -> (f64, Result<Result<(Vec<f32>, bool), usize>, ()>) {
         let Some(u) = zc_core::join_copies(&base, &part, &m, k) else { return (0.0, Err(())) };
         let v = mesh_volume(&u);
         if v0.is_some_and(|v0| !same_volume(v0, v)) {
@@ -1846,13 +1848,13 @@ fn join_whole(pos: &[f32], body: &[usize], cur: &[[V3; 3]], mats: &[crate::xform
             // не снимали ни разу, а стоили до 90 с
             let g: Vec<f32> = u.iter().map(|&x| q3(x as f64) as f32 + 0.0).collect();
             let g = if zc_core::fold_kinds(&g).0 > JOIN_GRID_FOLDS { None } else { good(g).ok() };
-            return (v, if grid { g.map_or(Err(()), |g| Ok(Ok(g))) } else { Ok(Ok(g.unwrap_or(u))) });
+            return (v, Ok(Ok(match g { Some(g) => (g, true), None => (u, !grid) })));
         }
     };
     let (v0, mut least) = if first {
         let (v0, r) = attempt(0, None);
         match r.ok()? {
-            Ok(u) => return Some(u),
+            Ok((u, _)) => return Some(u),
             Err(n) => (v0, n),
         }
     } else {
@@ -1865,25 +1867,91 @@ fn join_whole(pos: &[f32], body: &[usize], cur: &[[V3; 3]], mats: &[crate::xform
             hs.into_iter().map(|h| h.join().unwrap_or(Err(()))).collect()
         })
     };
+    let mut spare = None;
     for r in if first { wave(&[1, 2, 3]) } else { Vec::new() } {
         // отказ при округлении копий — не конец: остальным оно не мешает
         match r {
-            Ok(Ok(u)) => return Some(u),
+            Ok(Ok((u, true))) => return Some(u),
+            Ok(Ok((u, false))) => { spare.get_or_insert(u); }
             Ok(Err(n)) => least = least.min(n),
-            Err(()) if grid => return None,
             Err(()) => {}
         }
     }
     if !extra || grid || least > JOIN_EXTRA_BAD {
-        return None;
+        return spare;
     }
-    JOIN_EXTRA.iter().find_map(|ks| wave(ks).into_iter().find_map(|r| r.ok()?.ok()))
+    JOIN_EXTRA.iter().find_map(|ks| wave(ks).into_iter().find_map(|r| Some(r.ok()?.ok()?.0)))
 }
 
 /// шаг ключа вершины (`key_of`), мм, и куда отводить вершину, если место занято
 const KEY_STEP: f64 = 1e-3;
 const APART: [[i32; 3]; 13] = [[0, 0, 0], [1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1],
     [2, 0, 0], [-2, 0, 0], [0, 2, 0], [0, -2, 0], [0, 0, 2], [0, 0, -2]];
+
+/// шаг, на который отводит вершину `lift_slivers`: соседнее число f32 у
+/// координат 128…256 мм
+const LIFT_STEP: f64 = 1.0 / 65536.0;
+
+/// Щепка у порога площади (1e-6 у `edge_counts`) после поворота округляется
+/// до f32 и перестаёт быть гранью: каждая открывает три ребра (shelf --wide
+/// 30600017, поворот на 90°: 11 щепок, 31 ребро). Одна её вершина отходит на
+/// доли микрона, ключ прежний, все грани вокруг остаются гранями и смотрят
+/// туда же. `exact` — те же углы до округления. None — отводить нечего
+fn lift_slivers(out: &[f32], exact: &[V3]) -> Option<Vec<f32>> {
+    let mut out = out.to_vec();
+    let at = |m: &[f32], c: usize| [m[c * 3] as f64, m[c * 3 + 1] as f64, m[c * 3 + 2] as f64];
+    let crs = |a: V3, b: V3, c: V3| {
+        let (u, v) = ([b[0] - a[0], b[1] - a[1], b[2] - a[2]], [c[0] - a[0], c[1] - a[1], c[2] - a[2]]);
+        [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]]
+    };
+    let flat = |n: V3| zc_core::js_hypot3(n[0], n[1], n[2]) < 1e-6;
+    let was = |t: usize| crs(exact[t * 3], exact[t * 3 + 1], exact[t * 3 + 2]);
+    let now = |m: &[f32], t: usize| crs(at(m, t * 3), at(m, t * 3 + 1), at(m, t * 3 + 2));
+    let key = |m: &[f32], c: usize| { let p = at(m, c); zc_core::key_of(p[0], p[1], p[2]) };
+    let bad: Vec<usize> = (0..out.len() / 9).filter(|&t| flat(now(&out, t)) && !flat(was(t))).collect();
+    if bad.is_empty() {
+        return None;
+    }
+    let mut on: std::collections::HashMap<(i64, i64, i64), Vec<usize>> = bad.iter().flat_map(|&t| [0, 1, 2].map(|j| (key(&out, t * 3 + j), Vec::new()))).collect();
+    for c in 0..out.len() / 3 {
+        if let Some(l) = on.get_mut(&key(&out, c)) {
+            l.push(c);
+        }
+    }
+    for t in bad {
+        if !flat(now(&out, t)) {
+            continue; // уже поднята вместе с соседкой
+        }
+        'lift: for j in 0..3 {
+            let p = at(&out, t * 3 + j);
+            let k = key(&out, t * 3 + j);
+            let around = &on[&k];
+            let old: Vec<f32> = around.iter().flat_map(|&c| [out[c * 3], out[c * 3 + 1], out[c * 3 + 2]]).collect();
+            for n in 1..=4 {
+                for s in &APART[1..7] {
+                    let q = [0, 1, 2].map(|i| (p[i] + (s[i] * n) as f64 * LIFT_STEP) as f32);
+                    if zc_core::key_of(q[0] as f64, q[1] as f64, q[2] as f64) != k {
+                        continue;
+                    }
+                    for &c in around {
+                        out[c * 3..c * 3 + 3].copy_from_slice(&q);
+                    }
+                    let good = around.iter().all(|&c| {
+                        let (a, b) = (was(c / 3), now(&out, c / 3));
+                        flat(a) || (!flat(b) && a[0] * b[0] + a[1] * b[1] + a[2] * b[2] > 0.0)
+                    });
+                    if good {
+                        break 'lift;
+                    }
+                }
+            }
+            for (i, &c) in around.iter().enumerate() {
+                out[c * 3..c * 3 + 3].copy_from_slice(&old[i * 3..i * 3 + 3]);
+            }
+        }
+    }
+    Some(out)
+}
 
 /// перенесённое тело без единого дефекта — первое из трёх (см. вызов), а нет
 /// такого — перенесённое без округления и починенное (mend, объём прежний:
@@ -1892,7 +1960,8 @@ const APART: [[i32; 3]; 13] = [[0, 0, 0], [1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, 
 /// друг от друга после поворота попадали в один ключ, и сетка рвалась
 /// (shelf --wide 26100001, поворот на 90°); вторая отходит на шаг ключа.
 /// Щепка у порога площади после поворота перестаёт быть гранью и оставляет
-/// три открытых ребра — последней попыткой иглы режутся до всякой чистки
+/// три открытых ребра — её поднимает `lift_slivers`, а последней попыткой
+/// иглы режутся до всякой чистки
 fn moved_whole(pos: &[f32], m: &crate::xform::M4, d: &Doc) -> Option<Vec<f32>> {
     let flip = crate::xform::det(m) < 0.0;
     let at = |o: usize| [pos[o] as f64, pos[o + 1] as f64, pos[o + 2] as f64];
@@ -1933,11 +2002,32 @@ fn moved_whole(pos: &[f32], m: &crate::xform::M4, d: &Doc) -> Option<Vec<f32>> {
         }
         out
     };
-    let mended = |m: Vec<f32>| Some(mend(m, true, d)).filter(|m| whole(m));
-    [(false, false), (true, false), (true, true)].into_iter().map(|(s, r)| moved(s, r)).find(|m| whole(m))
-        .or_else(|| Some(apart()).filter(|m| whole(m)))
+    let lifted = |ap: &[f32]| {
+        let exact: Vec<V3> = (0..pos.len()).step_by(9).flat_map(|t| (if flip { [0, 6, 3] } else { [0, 3, 6] }).map(|k| {
+            let p = at(t + k);
+            crate::xform::apply(m, one[&zc_core::key_of(p[0], p[1], p[2])])
+        })).collect();
+        lift_slivers(ap, &exact)
+    };
+    let score = |m: &[f32]| (tears(m), zc_core::fold_kinds(m).0);
+    // целого не вышло — лучшее из починенных, если оно лучше нынешнего
+    let mut best: Option<((usize, usize), Vec<f32>)> = None;
+    let mut mended = |m: Vec<f32>| {
+        let m = mend(m, true, d);
+        let s = score(&m);
+        if s == (0, 0) {
+            return Some(m);
+        }
+        if best.as_ref().map_or(true, |b| s < b.0) {
+            best = Some((s, m));
+        }
+        None
+    };
+    let r = [(false, false), (true, false), (true, true)].into_iter().map(|(s, r)| moved(s, r)).find(|m| whole(m))
+        .or_else(|| { let ap = apart(); if whole(&ap) { return Some(ap); } let l = lifted(&ap)?; if whole(&l) { Some(l) } else { mended(l) } })
         .or_else(|| mended(moved(false, false)))
-        .or_else(|| mended(zc_core::resolve_needles(&apart())?))
+        .or_else(|| mended(zc_core::resolve_needles(&apart())?));
+    r.or_else(|| best.filter(|b| b.0 < score(&d.mesh)).map(|b| b.1))
 }
 
 /// тело с копией осталось с дефектами — соединить без промежуточного
@@ -2889,6 +2979,13 @@ fn fold_ladder(d: &mut Doc, local: bool) {
             }
             let n = zc_core::non_manifold_edge_count(&m);
             if n > n0 {
+                continue;
+            }
+            // свеча вправе убрать загиб, но не вывернуть вместо него
+            // треугольник: число граней у рёбер то же, а массив такого тела
+            // дал 105 разрывов (bracket --wide 30900017)
+            let t = zc_core::turned_edge_count(&m);
+            if t > 0 && t > zc_core::turned_edge_count(&d.mesh) {
                 continue;
             }
             let v = mesh_volume(&m);
@@ -6504,7 +6601,13 @@ fn inspect_opts(a: &Json) -> Result<zc_core::InspectOpts, String> {
 
 pub fn call(name: &str, args: &Json) -> Result<Json, String> {
     let (seq, data) = crate::session_snapshot();
-    let mut g = DOC.lock().unwrap();
+    let mut g = DOC.lock().unwrap_or_else(|p| {
+        // прошлая команда упала вне guarded: документ недоделан, взять из сеанса
+        DOC.clear_poison();
+        let mut g = p.into_inner();
+        *g = None;
+        g
+    });
     // сеанс сменила вкладка (или документа ещё нет) — взять его заново
     if g.as_ref().map_or(true, |d| d.seq != seq) {
         *g = Some(match &data {
@@ -6526,7 +6629,12 @@ pub fn call(name: &str, args: &Json) -> Result<Json, String> {
         let b = d.base_step("model without a recipe");
         d.hist.push(b);
     }
-    let res = exec(d, name, args);
+    let Some(res) = guarded(d, name, args) else {
+        // модель могла остаться недоделанной — следующая команда возьмёт её
+        // из сеанса, какой она была до этой
+        *g = None;
+        return Err(format!("{name}: internal error in the geometry engine — the command is undone, the model is as it was before it"));
+    };
     match res {
         Ok(mut r) => {
             if record {
@@ -6564,9 +6672,17 @@ pub fn call(name: &str, args: &Json) -> Result<Json, String> {
     }
 }
 
+/// exec, но сбой внутри (паника) — None, а не упавший поток с запертым
+/// документом: после него сервер не отвечал ни на одну команду
+fn guarded(d: &mut Doc, name: &str, args: &Json) -> Option<Result<Json, String>> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| exec(d, name, args))).ok()
+}
+
 /// zcExec: команда без записи в историю (повтор шагов идёт через неё же)
 fn exec(d: &mut Doc, name: &str, args: &Json) -> Result<Json, String> {
     // zcExec: lastBoolPath сбрасывается; pattern разбирается до команды
+    #[cfg(test)]
+    assert_ne!(name, "test_panic");
     d.last_bool = "";
     d.pattern = None;
     let pat = args.get("pattern").filter(|p| !matches!(p, Json::Null)).cloned();
@@ -7108,6 +7224,49 @@ mod tests {
         exec(&mut d, "mirror_body", &Json::parse(r#"{"plane_point":[70.8891,97.8824,2.0],"plane_normal":[1,0,0],"mode":"join"}"#).unwrap()).unwrap();
         assert_eq!(zc_core::fold_kinds(&d.mesh).0, 0);
         assert_eq!((zc_core::open_edge_count(&d.mesh), zc_core::non_manifold_edge_count(&d.mesh)), (0, 0));
+    }
+    /// Свеча fold_ladder выворачивала треугольник вместо загиба, boolmesh не
+    /// брал такое тело, и массив рвался (bracket --wide 30900017: 105)
+    #[test]
+    fn an_edge_move_never_turns_a_triangle_inside_out() {
+        let mut d = Doc::empty(0);
+        for (tool, args) in [
+            ("new_shape", r#"{"shape":"cube","size":40}"#),
+            ("loft_profiles", r#"{"profile_a":[[8,-1,8],[41,-1,8],[41,41,8],[8,41,8]],"profile_b":[[8,-1,41],[41,-1,41],[41,41,41],[8,41,41]],"operation":"cut"}"#),
+            ("add_hole", r#"{"point":[24,12,8],"normal":[0,0,1],"diameter":5,"depth":8}"#),
+            ("add_hole", r#"{"point":[24,28,8],"normal":[0,0,1],"diameter":5,"depth":8}"#),
+            ("bevel_edges", r#"{"points":[[8,20,8]],"size":3,"segments":6}"#),
+            ("pattern_body", r#"{"axis_point": [12.6295, 19.6334, 8.0], "axis": [0, 1, 0], "count": 3, "angle": 360}"#),
+            ("move_edge", r#"{"point": [21.867, 4.2745, 8.0], "distance": 0.69, "end": "straight"}"#),
+            ("pattern_body", r#"{"axis_point": [34.0343, 7.5409, 10.2255], "axis": [0, 1, 0], "count": 4, "angle": 90}"#),
+        ] {
+            let r = exec(&mut d, tool, &Json::parse(args).unwrap());
+            assert!(r.is_ok() || tool == "move_edge", "{tool}: {r:?}");
+            assert_eq!(zc_core::turned_edge_count(&d.mesh), 0, "{tool}");
+            assert_eq!((tears(&d.mesh), zc_core::fold_kinds(&d.mesh).0), (0, 0), "{tool}");
+        }
+    }
+    /// Целое тело, не легшее на сетку 0.001, отбрасывалось, и оставалось
+    /// рваное (shelf --wide 30600017: 8 разрывов, 16 загибов)
+    #[test]
+    fn a_shelf_copy_takes_the_whole_body_off_the_grid() {
+        let path = format!("{}/tests/fixtures/bench_shelf.3mf", env!("CARGO_MANIFEST_DIR")).replace('\\', "/");
+        let mut d = Doc::empty(0);
+        import_3mf(&mut d, &Json::parse(&format!(r#"{{"path":"{}"}}"#, path)).unwrap()).unwrap();
+        for (tool, args) in [
+            ("loft_profiles", r#"{"profile_a": [[28.4643, 154.3051, 1.5], [28.4643, 161.2489, 1.5], [21.5205, 161.2489, 1.5], [21.5205, 154.3051, 1.5]], "profile_b": [[28.9215, 153.8479, 6.0826], [28.9215, 161.7061, 6.0826], [21.0633, 161.7061, 6.0826], [21.0633, 153.8479, 6.0826]], "operation": "join"}"#),
+            ("pattern_body", r#"{"axis_point": [75.3524, 247.0, 15.7404], "axis": [0.0, 1.0, 0.0], "count": 5, "angle": 150}"#),
+            ("mirror_body", r#"{"plane_point": [80.1347, 121.9195, 34.3675], "plane_normal": [1, 0, 0], "mode": "flip"}"#),
+            ("mirror_body", r#"{"plane_point": [136.8968, 188.0391, 71.7782], "plane_normal": [0, 1, 0], "mode": "join"}"#),
+            ("transform_body", r#"{"move": [0.95, 1.64, 0.8], "copies": 1}"#),
+        ] {
+            exec(&mut d, tool, &Json::parse(args).unwrap()).unwrap();
+        }
+        assert_eq!((tears(&d.mesh), zc_core::fold_kinds(&d.mesh).0), (0, 0));
+        assert!((mesh_volume(&d.mesh) - 1259422.7).abs() < 700.0);
+        // поворот: 11 щепок у порога площади переставали быть гранями — 688 разрывов
+        exec(&mut d, "transform_body", &Json::parse(r#"{"rotate":{"axis":[0,0,1],"angle":90}}"#).unwrap()).unwrap();
+        assert_eq!((tears(&d.mesh), zc_core::fold_kinds(&d.mesh).0), (0, 0));
     }
     #[test]
     fn a_rotate_after_a_copy_leaves_no_folds_on_final() {
@@ -7889,5 +8048,14 @@ mod tests {
         }
         let v = mesh_volume(&d.mesh);
         assert!((v - 30106.0).abs() < 2.0 && tears(&d.mesh) == 0 && zc_core::fold_kinds(&d.mesh).0 == 0, "{v}");
+    }
+
+    /// Сбой внутри команды — ответ об ошибке, а не упавший поток
+    #[test]
+    fn a_panic_inside_a_command_is_an_answer() {
+        let mut d = Doc::empty(0);
+        assert!(guarded(&mut d, "test_panic", &Json::Null).is_none());
+        let a = Json::parse(r#"{"shape":"cube","size":40}"#).unwrap();
+        assert!(guarded(&mut d, "new_shape", &a).unwrap().is_ok());
     }
 }

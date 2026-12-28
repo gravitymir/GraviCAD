@@ -138,6 +138,31 @@ pub fn non_manifold_edge_count(pos: &[f32]) -> usize {
     edge_counts(pos).values().filter(|c| c.1 > 2).count()
 }
 
+/// `turnedEdgeCount(pos)`: рёбра ровно на двух треугольниках, которые обходят
+/// его в одну сторону: один из них вывернут. Счёт граней такого не видит, а
+/// boolmesh тело не берёт, и запасной движок рвёт его
+pub fn turned_edge_count(pos: &[f32]) -> usize {
+    let mut id: FxMap<K, u32> = FxMap::default();
+    let mut cnt: FxMap<u64, (u32, i32)> = FxMap::default();
+    cnt.reserve(pos.len() / 6);
+    for o in (0..pos.len() / 9 * 9).step_by(9) {
+        let k: [u32; 3] = std::array::from_fn(|j| {
+            let nx = id.len() as u32;
+            *id.entry(key_at(pos, o + j * 3)).or_insert(nx)
+        });
+        for e in 0..3 {
+            let (a, b) = (k[e], k[(e + 1) % 3]);
+            if a == b {
+                continue;
+            }
+            let c = cnt.entry(ek2(a, b)).or_insert((0, 0));
+            c.0 += 1;
+            c.1 += if a < b { 1 } else { -1 };
+        }
+    }
+    cnt.values().filter(|c| c.0 == 2 && c.1 != 0).count()
+}
+
 /// `weldOpenVertices(eps)`: (сетка или `None`, число сведённых вершин).
 pub fn weld_open_vertices(pos: &[f32], eps: f64) -> (Option<Vec<f32>>, usize) {
     // рёбра в порядке первой встречи: (концы как встретились, счёт); порядок

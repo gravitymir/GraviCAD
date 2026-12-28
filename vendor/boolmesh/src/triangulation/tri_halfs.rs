@@ -1,5 +1,6 @@
 //--- Copyright (C) 2025 Saki Komikado <komietty@gmail.com>,
 //--- This Source Code Form is subject to the terms of the Mozilla Public License v.2.0.
+//--- Изменено для ZeroCAD (2026): убранный треугольник не берётся второй раз.
 
 use crate::{next_of, Half, Vec3u};
 #[cfg(feature = "rayon")] use rayon::prelude::*;
@@ -158,7 +159,10 @@ fn step(
         let h1 = hs[i1].clone();
 
         if !(h0.tail == h1.head && h0.head == h1.tail) { break; }
-        if hs[next_of(i0)].head == hs[next_of(i1)].head { // overlap
+        // Уже убранный треугольник второй раз не берём (правка ZeroCAD, так и в
+        // Manifold): на ребре четырёх граней он забирал чужую пару, у живого
+        // треугольника пропадало ребро, и упрощение падало (shelf --wide 41300009)
+        if h1.pair != REMOVE_FLAG && hs[next_of(i0)].head == hs[next_of(i1)].head { // overlap
             hs[i0].pair = REMOVE_FLAG;
             hs[i1].pair = REMOVE_FLAG;
             if k != j { is.swap(j, k); }

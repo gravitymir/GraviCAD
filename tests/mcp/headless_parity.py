@@ -1066,6 +1066,28 @@ CHAINS = [
      ('mirror_body', {'plane_point': [27.1122, 227.0, 58.899], 'plane_normal': [1, 0, 0], 'mode': 'join'}),
      ('transform_body', {'move': [-0.34, 2.55, 4.95], 'copies': 1}),
      ('get_state', {})],
+    # сдвиг ребра выворачивал треугольник, массив рвался (bracket --wide 30900017)
+    [
+        ('new_shape', {"shape": "cube", "size": 40}),
+        ('loft_profiles', {"profile_a": [[8, -1, 8], [41, -1, 8], [41, 41, 8], [8, 41, 8]], "profile_b": [[8, -1, 41], [41, -1, 41], [41, 41, 41], [8, 41, 41]], "operation": "cut"}),
+        ('add_hole', {"point": [24, 12, 8], "normal": [0, 0, 1], "diameter": 5, "depth": 8}),
+        ('add_hole', {"point": [24, 28, 8], "normal": [0, 0, 1], "diameter": 5, "depth": 8}),
+        ('bevel_edges', {"points": [[8, 20, 8]], "size": 3, "segments": 6}),
+        ('pattern_body', {"axis_point": [12.6295, 19.6334, 8.0], "axis": [0, 1, 0], "count": 3, "angle": 360}),
+        ('move_edge', {"point": [21.867, 4.2745, 8.0], "distance": 0.69, "end": "straight"}),
+        ('pattern_body', {"axis_point": [34.0343, 7.5409, 10.2255], "axis": [0, 1, 0], "count": 4, "angle": 90}),
+    ],
+    # перенос копией: целое тело без сетки лучше рваного (shelf --wide 30600017)
+    [
+        ('import_3mf', {"path": "tests/fixtures/bench_shelf.3mf"}),
+        ('loft_profiles', {"profile_a": [[28.4643, 154.3051, 1.5], [28.4643, 161.2489, 1.5], [21.5205, 161.2489, 1.5], [21.5205, 154.3051, 1.5]], "profile_b": [[28.9215, 153.8479, 6.0826], [28.9215, 161.7061, 6.0826], [21.0633, 161.7061, 6.0826], [21.0633, 153.8479, 6.0826]], "operation": "join"}),
+        ('pattern_body', {"axis_point": [75.3524, 247.0, 15.7404], "axis": [0.0, 1.0, 0.0], "count": 5, "angle": 150}),
+        ('mirror_body', {"plane_point": [80.1347, 121.9195, 34.3675], "plane_normal": [1, 0, 0], "mode": "flip"}),
+        ('mirror_body', {"plane_point": [136.8968, 188.0391, 71.7782], "plane_normal": [0, 1, 0], "mode": "join"}),
+        ('transform_body', {"move": [0.95, 1.64, 0.8], "copies": 1}),
+        ('transform_body', {'rotate': {'axis': [0, 0, 1], 'angle': 90}}),
+        ('get_state', {}),
+    ],
 ]
 
 fails = 0

@@ -145,8 +145,9 @@ fn add_new_edge_verts(
 // Creating a partial halfedges from a list of positions.
 // It's very confusing, but it's not aiming to pair twins (pair is -1).
 // It's more likely to say pairing sta-end vertex and make a halfedge
-fn pair_up(pts: &mut [EdgePt]) -> Vec<Half> {
-    assert_eq!(pts.len() % 2, 0);
+fn pair_up(pts: &mut [EdgePt]) -> Result<Vec<Half>, String> {
+    // правка ZeroCAD: отказ вместо паники — тело соединит другая попытка
+    if pts.len() % 2 != 0 { return Err("boolean45: an edge has an odd number of points".into()); }
     let nh = pts.len() / 2;
     let mid_idx = {
         let mut sta_idx = 0;
@@ -171,7 +172,7 @@ fn pair_up(pts: &mut [EdgePt]) -> Vec<Half> {
     for i in 0..nh {
         edges.push(Half::tmp(pts[i].vid, pts[i + nh].vid));
     }
-    edges
+    Ok(edges)
 }
 
 fn append_partial_edges(
@@ -187,7 +188,7 @@ fn append_partial_edges(
     pt_p: &mut BTreeMap<usize, Vec<EdgePt>>, //
     face_ptr_r: &mut [i32],                 //
     whole_flag: &mut [bool],                // a flag to find out a halfedge from mfd_p is entirely usable in mfd_r
-) {
+) -> Result<(), String> {
     for (hid_p, pt) in pt_p {
         let hpos_p = pt;
         let h = &hs_p[*hid_p];
@@ -206,7 +207,7 @@ fn append_partial_edges(
         for i in 0..i_tail.abs() as usize { hpos_p.push(EdgePt{ val: p_tail.dot(dif), vid: vid_p2r[h.tail] as usize + i, cid: usize::MAX, is_tail: i_tail > 0 }); }
         for i in 0..i_head.abs() as usize { hpos_p.push(EdgePt{ val: p_head.dot(dif), vid: vid_p2r[h.head] as usize + i, cid: usize::MAX, is_tail: i_head < 0 }); }
 
-        let mut half_seq = pair_up(hpos_p);
+        let mut half_seq = pair_up(hpos_p)?;
         let fp_l = face_of(*hid_p);
         let fp_r = face_of(h.pair);
         let fid_l = fid_p2r[fp_l] as usize;
@@ -231,6 +232,7 @@ fn append_partial_edges(
             rs_r[bk_edge] = bk_tri;
         }
     }
+    Ok(())
 }
 
 fn append_new_edges(
@@ -241,7 +243,7 @@ fn append_new_edges(
     pt_new: &mut BTreeMap<(usize, usize), Vec<EdgePt>>, //
     hs_r: &mut [Half],                                 // the halfedge data of mfd_r, empty yet
     rs_r: &mut [Tref],                                 //
-) {
+) -> Result<(), String> {
     for ((fid_p, fid_q), pt_init) in pt_new.iter_mut() {
         let     pt = pt_init;
         let mut bb = BBox::default();
@@ -252,7 +254,7 @@ fn append_new_edges(
             p.val = ps_r[p.vid][d];
         }
 
-        let mut half_seq = pair_up(pt);
+        let mut half_seq = pair_up(pt)?;
         let fid_l = fid_pq2r[*fid_p] as usize;
         let fid_r = fid_pq2r[*fid_q + nf_p] as usize;
         let fw_ref = Tref { mid: 0, fid: *fid_p, ..Default::default() };
@@ -269,6 +271,7 @@ fn append_new_edges(
             rs_r[bk_edge] = bk_ref;
         }
     }
+    Ok(())
 }
 
 fn append_whole_edges(
@@ -330,7 +333,7 @@ pub fn boolean45<S>(
     mq: &Manifold<S>,
     b03: &Boolean03,
     op: &OpType
-) -> Boolean45 {
+) -> Result<Boolean45, String> {
     let c1 = if op == &OpType::Intersect {0} else {1};
     let c2 = if op == &OpType::Add       {1} else {0};
     let c3 = if op == &OpType::Intersect {1} else {-1};
@@ -381,15 +384,15 @@ pub fn boolean45<S>(
     let fid_p2r = &fid_pq2r[0..mp.nf];
     let fid_q2r = &fid_pq2r[mp.nf..];
 
-    append_partial_edges(&i03, &mp.hs, &mp.ps, &ps_r, &vid_p2r, fid_p2r, true,  &mut hs_r, &mut rs_r, &mut pt_p, &mut face_ptr_r, &mut whole_flag_p);
-    append_partial_edges(&i30, &mq.hs, &mq.ps, &ps_r, &vid_q2r, fid_q2r, false, &mut hs_r, &mut rs_r, &mut pt_q, &mut face_ptr_r, &mut whole_flag_q);
+    append_partial_edges(&i03, &mp.hs, &mp.ps, &ps_r, &vid_p2r, fid_p2r, true,  &mut hs_r, &mut rs_r, &mut pt_p, &mut face_ptr_r, &mut whole_flag_p)?;
+    append_partial_edges(&i30, &mq.hs, &mq.ps, &ps_r, &vid_q2r, fid_q2r, false, &mut hs_r, &mut rs_r, &mut pt_q, &mut face_ptr_r, &mut whole_flag_q)?;
 
-    append_new_edges(&ps_r, &fid_pq2r, mp.nf, &mut face_ptr_r, &mut pt_new, &mut hs_r, &mut rs_r);
+    append_new_edges(&ps_r, &fid_pq2r, mp.nf, &mut face_ptr_r, &mut pt_new, &mut hs_r, &mut rs_r)?;
 
     append_whole_edges(&i03, &mp.hs, fid_p2r, &vid_p2r, &whole_flag_p, true,  &mut face_ptr_r, &mut hs_r, &mut rs_r);
     append_whole_edges(&i30, &mq.hs, fid_q2r, &vid_q2r, &whole_flag_q, false, &mut face_ptr_r, &mut hs_r, &mut rs_r);
 
-    Boolean45 {
+    Ok(Boolean45 {
         ps: ps_r,
         ns: ns_r,
         hs: hs_r,
@@ -397,5 +400,5 @@ pub fn boolean45<S>(
         hid_per_f,
         nv_from_p: nv_rp as usize,
         nv_from_q: nv_rq as usize,
-    }
+    })
 }

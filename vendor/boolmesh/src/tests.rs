@@ -41,8 +41,8 @@ mod test_intersection {
         let mut p2q1 = vec![];
         let (x12, v12) = intersect12(&mfd_p, &mfd_q, &mut p1q2, expand, true);
         let (x21, v21) = intersect12(&mfd_p, &mfd_q, &mut p2q1, expand, false);
-        let w03 = winding03(&mfd_p, &mfd_q, expand, true);
-        let w30 = winding03(&mfd_p, &mfd_q, expand, false);
+        let w03 = winding03(&mfd_p, &mfd_q, expand, true, &p1q2);
+        let w30 = winding03(&mfd_p, &mfd_q, expand, false, &p2q1);
 
         assert_eq!(w03, vec![0, 0, 0, 0]);
         assert_eq!(w30, vec![0, 0, 0, 1]);
@@ -59,7 +59,7 @@ mod test_intersection {
         }
         let op = OpType::Subtract;
         let b03 = Boolean03{ p1q2, p2q1, x12, x21, w03, w30, v12, v21 };
-        let b45 = boolean45(&mfd_p, &mfd_q, &b03, &op);
+        boolean45(&mfd_p, &mfd_q, &b03, &op).unwrap();
     }
 
     #[test]
@@ -71,8 +71,8 @@ mod test_intersection {
         let mut p2q1 = vec![];
         let (x12, v12) = intersect12(&mfd_p, &mfd_q, &mut p1q2, -1., true);
         let (x21, v21) = intersect12(&mfd_p, &mfd_q, &mut p2q1, -1., false);
-        let w03 = winding03(&mfd_p, &mfd_q, expand, true);
-        let w30 = winding03(&mfd_p, &mfd_q, expand, false);
+        let w03 = winding03(&mfd_p, &mfd_q, expand, true, &p1q2);
+        let w30 = winding03(&mfd_p, &mfd_q, expand, false, &p2q1);
 
         let v12_ = vec![
             Vec3::new(-0.763707, -0.763707, 0.440927),
@@ -98,7 +98,7 @@ mod test_intersection {
 
         let op = OpType::Subtract;
         let b03 = Boolean03{ p1q2, p2q1, x12, x21, w03, w30, v12, v21 };
-        let b45 = boolean45(&mfd_p, &mfd_q, &b03, &op);
+        boolean45(&mfd_p, &mfd_q, &b03, &op).unwrap();
     }
 }
 
@@ -873,5 +873,30 @@ mod test_determinism {
                 assert_eq!(fingerprint(&compute_boolean(&block, &other, op()).unwrap()), first);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod test_tri_halfs {
+    use crate::triangulation::tri_halfs::tri_halfs_single;
+    use crate::Vec3u;
+
+    /// Тетраэдр и лишняя пара встречных треугольников на его грани: уходит
+    /// ровно пара, целиком. Прежде третий такой же треугольник брал уже
+    /// убранный второй раз, и у живых пропадали рёбра
+    #[test]
+    fn overlapped_pair_is_removed_whole() {
+        let t = [[0, 1, 2], [0, 1, 2], [0, 2, 1], [1, 0, 3], [2, 1, 3], [0, 2, 3]];
+        for i in 0..6 { for j in 0..6 { for k in 0..6 {
+            let mut u = t; u.swap(0, i); u.swap(1, j); u.swap(2, k);
+            let ts = u.iter().map(|v| Vec3u::new(v[0], v[1], v[2])).collect::<Vec<_>>();
+            let hs = tri_halfs_single(&ts);
+            let gone = hs.chunks(3).map(|h| h.iter().filter(|h| h.tail().is_none()).count()).collect::<Vec<_>>();
+            assert_eq!(gone.iter().filter(|&&n| n == 3).count(), 2, "{gone:?} {u:?}");
+            assert!(gone.iter().all(|&n| n == 0 || n == 3), "{gone:?} {u:?}");
+            for (a, h) in hs.iter().enumerate().filter(|(_, h)| h.tail().is_some()) {
+                assert_eq!((hs[h.pair].pair, hs[h.pair].head, hs[h.pair].tail), (a, h.tail, h.head));
+            }
+        }}}
     }
 }
