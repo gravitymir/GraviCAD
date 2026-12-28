@@ -785,7 +785,7 @@ pub fn split_closed_parts(pos: &[f32]) -> (Vec<f32>, Vec<f32>) {
 }
 
 /// openEdgesOfTris: открытые рёбра (вырожденные по ключу треугольники — мимо)
-fn open_edges_of(tris: &[[V3; 3]]) -> usize {
+pub fn open_edges_of(tris: &[[V3; 3]]) -> usize {
     let mut c: HashMap<(K, K), u32> = HashMap::new();
     for t in tris {
         let k = [key_of(t[0][0], t[0][1], t[0][2]), key_of(t[1][0], t[1][1], t[1][2]), key_of(t[2][0], t[2][1], t[2][2])];

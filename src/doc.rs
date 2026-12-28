@@ -7753,6 +7753,14 @@ mod tests {
         ]);
     }
     #[test]
+    fn a_bevel_of_all_plate_edges_is_batched() {
+        // стресс --wide, plate 33300000: 850 рёбер по одному шли дольше 15 минут
+        chain_stays_whole(&[
+            ("import_3mf", r#"{"path": "tests/fixtures/bench_plate.3mf"}"#),
+            ("bevel_edges", r#"{"edges": "all", "size": 0.1, "segments": 3}"#),
+        ]);
+    }
+    #[test]
     fn a_pattern_of_a_pyramid_edge_stays_whole() {
         // стресс --wide, pyramid 1600002
         chain_stays_whole(&[

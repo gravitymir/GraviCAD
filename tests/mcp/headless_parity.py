@@ -1088,6 +1088,12 @@ CHAINS = [
         ('transform_body', {'rotate': {'axis': [0, 0, 1], 'angle': 90}}),
         ('get_state', {}),
     ],
+    # фаска 850 рёбер пачками (plate --wide 33300000)
+    [
+        ('import_3mf', {"path": "tests/fixtures/bench_plate.3mf"}),
+        ('bevel_edges', {"edges": "all", "size": 0.1, "segments": 3}),
+        ('get_state', {}),
+    ],
 ]
 
 fails = 0

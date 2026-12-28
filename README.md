@@ -6236,6 +6236,17 @@ MCP, сверка, стресс на шести моделях, зёрна 1…3
      Тесты overlapped_pair_is_removed_whole (vendor/boolmesh),
      a_needle_face_keeps_its_crossings, a_panic_inside_a_command_is_an_answer,
      «a trap inside the engine…» (node)
+   * зависания фаски на многих рёбрах (`bevel_edges` с `all` на плите —
+     дольше 15 минут, `bottom_rim` на FINAL — 6 минут). Каждое ребро шло
+     отдельной булевой, порядков рёбер четыре, а на плите 850 рёбер. От 32
+     рёбер инструменты идут пачками (`batches` в src/bevel_edges.rs,
+     `bevelBatches` в web/geom.js): в пачке габариты не касаются, порядок
+     соединений и вычитаний сохраняется. Там же: чистка крошек после
+     булевой больше не открывает тело, а отказ движка бракует порядок и не
+     уходит на запасной путь по одному ребру. FINAL — 361 → 20 с, плита с
+     0.34 мм — 26–50 с и честный отказ с рабочим размером. Меньше 32
+     рёбер — всё как было. Тесты a_bevel_of_all_plate_edges_is_batched,
+     touching_edges_go_to_different_batches_and_order_is_kept, цепочка 81
    * Лучи показали ещё: у bracket 5700002, cube 5300001, pyramid 16500000,
      16200000 и ring 2800000 тело самопересечено ДО зеркала — вероятная
      причина их загибов; искать в командах перед ним (`shell_body`,

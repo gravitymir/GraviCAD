@@ -3672,23 +3672,69 @@ function manifoldBooleanOrNull(aTris, bTris, op){
 // для углов (после всех рёбер); orders — порядки рёбер (номера в tools):
 // порядок булевых важен, берём первый, при котором тело не порвалось.
 // Ответ: {arr, broken, order, engine} или {needPage: true}, если точная
-// булева отказала — тогда страница считает прежним путём (там есть BSP)
+// булева отказала — тогда страница считает прежним путём (там есть BSP).
+// Рёбер от BEVEL_BATCH_FROM — отказ бракует только этот порядок: запасной
+// путь по одному ребру шёл бы часами
+const BEVEL_BATCH_FROM = 32; // с какого числа рёбер фаска идёт пачками
+// Ряд инструментов — пачками, пачка — одна булева. Габариты в пачке не
+// касаются; в более раннюю пачку ребро уходит, если не задевает по пути
+// пачек с другой операцией. На плите 850 рёбер, по одному каждый порядок
+// шёл больше минуты. Бит в бит с batches (src/bevel_edges.rs)
+function bevelBatches(list){
+  if(list.length < BEVEL_BATCH_FROM) return list.map(t => [t]);
+  const out = [], boxes = [];
+  for(const t of list){
+    const b = [Infinity, Infinity, Infinity, -Infinity, -Infinity, -Infinity];
+    for(const tri of t.tris) for(const v of tri){
+      const p = [v.x, v.y, v.z];
+      for(let k=0;k<3;k++){ b[k] = Math.min(b[k], p[k] - 0.01); b[k+3] = Math.max(b[k+3], p[k] + 0.01); }
+    }
+    const apart = x => x[0] > b[3] || b[0] > x[3] || x[1] > b[4] || b[1] > x[4] || x[2] > b[5] || b[2] > x[5];
+    let to = -1;
+    for(let g=out.length-1; g>=0; g--){
+      const free = boxes[g].every(apart);
+      if(!out[g][0].union === !t.union){ if(free) to = g; }
+      else if(!free) break;
+    }
+    if(to < 0){ out.push([t]); boxes.push([b]); }
+    else { out[to].push(t); boxes[to].push(b); }
+  }
+  return out;
+}
 function bevelRoundCore(base, tools, corners, orders){
   const h0 = meshHealthOf(base);
   const big = t => new THREE.Vector3().subVectors(t[1],t[0])
     .cross(new THREE.Vector3().subVectors(t[2],t[0])).length() > 1e-6;
+  const many = tools.length >= BEVEL_BATCH_FROM;
+  // чистка крошек не вправе открыть тело: следующая булева его не примет
+  const sift = r => {
+    const f = r.filter(big);
+    return many && f.length < r.length && openEdgesOfTris(f) ? r : f;
+  };
   let broken = '', engine = '';
-  for(let oi=0; oi<orders.length; oi++){
+  order: for(let oi=0; oi<orders.length; oi++){
     let body = [];
     for(let i=0;i<base.length;i+=9)
       body.push([new THREE.Vector3(base[i],base[i+1],base[i+2]),
                  new THREE.Vector3(base[i+3],base[i+4],base[i+5]),
                  new THREE.Vector3(base[i+6],base[i+7],base[i+8])]);
-    for(const tool of orders[oi].map(i => tools[i]).concat(corners)){
-      const r = exactBool(body, tool.tris, tool.union ? 'union' : 'subtract', true);
-      if(!r) return {needPage: true};
-      engine = geomLastEngine;
-      body = r.filter(big);
+    for(const pack of bevelBatches(orders[oi].map(i => tools[i])).concat(bevelBatches(corners))){
+      const op = pack[0].union ? 'union' : 'subtract';
+      if(pack.length > 1){
+        const r = exactBool(body, pack.flatMap(t => t.tris), op, true);
+        if(r){ engine = geomLastEngine; body = sift(r); continue; }
+      }
+      for(const tool of pack){
+        const r = exactBool(body, tool.tris, op, true);
+        if(!r){
+          if(!many) return {needPage: true};
+          broken = 'the boolean refused';
+          setMeshFromArray(base);
+          continue order;
+        }
+        engine = geomLastEngine;
+        body = sift(r);
+      }
     }
     const q = x => Math.round(x*1000)/1000;
     const arr = new Float32Array(body.length * 9);

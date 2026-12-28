@@ -197,6 +197,13 @@ test('chords, text carve, solid boolean, bevel: Rust = JS', () => {
   const tools = [{tris: box(-1, -1, 8, 41, 2, 11), union: false}, {tris: box(38, -1, -1, 41, 41, 2), union: false}, {tris: box(10, 10, 9, 20, 20, 12), union: true}];
   for(const orders of [[[0]], [[0, 1]], [[0, 1, 2], [2, 1, 0]]])
     same(cube, () => G.ctx.bevelRoundCore(Float32Array.from(cube), tools, [], orders), 'bevelRoundCore ' + JSON.stringify(orders), fails);
+  // от 32 инструментов — пачками (bevelBatches): соседи задевают друг друга
+  const many = [];
+  for(let i = 0; i < 36; i++) many.push({tris: box(i*1.1, -1, 8, i*1.1 + 1.3, 2 + (i % 5)*0.3, 11), union: false});
+  for(let i = 0; i < 6; i++) many.push({tris: box(i*6 + 1, 1, 9, i*6 + 4, 5, 12), union: true});
+  const all = many.map((_, i) => i);
+  for(const orders of [[all], [all.slice().reverse()]])
+    same(cube, () => G.ctx.bevelRoundCore(Float32Array.from(cube), many, [], orders), 'bevelRoundCore batched ' + orders[0][0], fails);
   assert.deepEqual(fails, []);
   const st = statOf();
   console.log('chords/text/bool/bevel:', JSON.stringify(st));

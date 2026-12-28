@@ -760,21 +760,119 @@ pub fn flush_caps(edges: &[Ed], size: f64, mesh: &[f32]) -> Option<Vec<f32>> {
     Some(m)
 }
 
+/// с какого числа рёбер фаска идёт пачками, а не по одному ребру
+const BATCH_FROM: usize = 32;
+
+/// bevelBatches: ряд инструментов — пачками, пачка — одна булева. Габариты
+/// в пачке не касаются; в более раннюю пачку ребро уходит, если не задевает
+/// по пути пачек с другой операцией. На плите 850 рёбер, по одному каждый порядок шёл больше минуты
+fn batches<'a>(list: &[&'a (Vec<Tri>, bool)]) -> Vec<Vec<&'a (Vec<Tri>, bool)>> {
+    if list.len() < BATCH_FROM {
+        return list.iter().map(|&t| vec![t]).collect();
+    }
+    let bb = |t: &[Tri]| {
+        let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+        for v in t.iter().flatten() {
+            for k in 0..3 {
+                lo[k] = lo[k].min(v[k] - 0.01);
+                hi[k] = hi[k].max(v[k] + 0.01);
+            }
+        }
+        (lo, hi)
+    };
+    let mut out: Vec<Vec<&(Vec<Tri>, bool)>> = Vec::new();
+    let mut boxes: Vec<Vec<(V3, V3)>> = Vec::new();
+    for &t in list {
+        let b = bb(&t.0);
+        let apart = |x: &(V3, V3)| (0..3).any(|k| x.0[k] > b.1[k] || b.0[k] > x.1[k]);
+        let mut to = None;
+        for g in (0..out.len()).rev() {
+            let free = boxes[g].iter().all(apart);
+            if out[g][0].1 == t.1 {
+                if free {
+                    to = Some(g);
+                }
+            } else if !free {
+                break;
+            }
+        }
+        match to {
+            Some(g) => {
+                out[g].push(t);
+                boxes[g].push(b);
+            }
+            None => {
+                out.push(vec![t]);
+                boxes.push(vec![b]);
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod batch_tests {
+    use super::*;
+    /// ящик: для раскладки важен только габарит
+    fn tool(x: f64, union: bool) -> (Vec<Tri>, bool) {
+        (vec![[[x, 0.0, 0.0], [x + 1.0, 1.0, 0.0], [x, 0.0, 1.0]]], union)
+    }
+    #[test]
+    fn touching_edges_go_to_different_batches_and_order_is_kept() {
+        // 40 рёбер цепочкой (соседи касаются), за ними союз поверх первого
+        // и вычитание поверх союза — оно обязано остаться после него
+        let mut l: Vec<_> = (0..40).map(|i| tool(i as f64, false)).collect();
+        l.push(tool(0.5, true));
+        l.push(tool(0.2, false));
+        l.push(tool(90.0, false));
+        let out = batches(&l.iter().collect::<Vec<_>>());
+        let at = |i: usize| out.iter().position(|p| p.iter().any(|t| std::ptr::eq(*t, &l[i]))).unwrap();
+        assert_eq!(out.iter().map(|p| p.len()).sum::<usize>(), l.len());
+        assert_eq!((at(0), at(1), at(2)), (0, 1, 0));
+        assert_eq!((at(40), at(41), at(42)), (2, 3, 0));
+        assert_eq!(batches(&l.iter().take(31).collect::<Vec<_>>()).len(), 31);
+    }
+}
+
 /// bevelRoundCore: булевы инструментов в порядках orders; первый целый.
 /// Ответ: (сетка, broken, номер порядка); Err — точная булева отказала
-/// (во вкладке тогда считает BSP на странице)
+/// (во вкладке тогда считает BSP на странице). Рёбер от BATCH_FROM — отказ
+/// бракует только этот порядок: запасной путь по одному ребру шёл бы часами
 pub fn round_core(base: &[f32], tools: &[(Vec<Tri>, bool)], ctools: &[(Vec<Tri>, bool)], orders: &[Vec<usize>],
                   prot: &zc_core::Protect, lock: &zc_core::Lock) -> Result<(Vec<f32>, String, usize), ()> {
     let h0 = crate::face::mesh_health(base);
     let big = |t: &Tri| length(cross(sub(t[1], t[0]), sub(t[2], t[0]))) > 1e-6;
     let mut broken = String::new();
     let mut last = Vec::new();
-    for (oi, ord) in orders.iter().enumerate() {
+    let many = tools.len() >= BATCH_FROM;
+    // чистка крошек не вправе открыть тело: следующая булева его не примет
+    let sift = |r: Vec<Tri>| {
+        let f: Vec<Tri> = r.iter().filter(|t| big(t)).copied().collect();
+        if many && f.len() < r.len() && crate::face::open_edges_of(&f) > 0 { r } else { f }
+    };
+    'order: for (oi, ord) in orders.iter().enumerate() {
         let mut body = crate::face::tris_of(base);
-        for (tris, union) in ord.iter().map(|&i| &tools[i]).chain(ctools.iter()) {
-            let op = if *union { zc_core::Op::Union } else { zc_core::Op::Subtract };
-            let r = crate::face::exact_bool(&body, tris, op).ok_or(())?;
-            body = r.into_iter().filter(|t| big(t)).collect();
+        let row: Vec<_> = ord.iter().map(|&i| &tools[i]).collect();
+        for pack in batches(&row).into_iter().chain(batches(&ctools.iter().collect::<Vec<_>>())) {
+            let op = if pack[0].1 { zc_core::Op::Union } else { zc_core::Op::Subtract };
+            if pack.len() > 1 {
+                let all: Vec<Tri> = pack.iter().flat_map(|t| t.0.iter().copied()).collect();
+                if let Some(r) = crate::face::exact_bool(&body, &all, op) {
+                    body = sift(r);
+                    continue;
+                }
+            }
+            for t in pack {
+                match crate::face::exact_bool(&body, &t.0, op) {
+                    Some(r) => body = sift(r),
+                    None if many => {
+                        broken = "the boolean refused".into();
+                        last = base.to_vec();
+                        continue 'order;
+                    }
+                    None => return Err(()),
+                }
+            }
         }
         let q = |x: f64| (crate::jsnum::js_round(x * 1000.0) / 1000.0) as f32;
         let mut arr = Vec::with_capacity(body.len() * 9);
