@@ -1112,6 +1112,40 @@ CHAINS = [
         ('pattern_body', {"axis_point": [12.5149, 38.5348, 9.1633], "axis": [-0.3214, 0.9469, 0.0], "count": 5, "angle": 150}),
         ('get_state', {}),
     ],
+    # укладка на грань рвала тело поворотом (ring, gear, shelf, cube --wide)
+    [
+        ('new_shape', {'shape': 'cylinder', 'size': 40, 'height': 15}),
+        ('add_hole', {'point': [20, 20, 15], 'normal': [0, 0, 1], 'diameter': 24, 'depth': 15}),
+        ('bevel_outline', {'point': [4, 20, 15], 'normal': [0, 0, 1], 'size': 1, 'segments': 3, 'outlines': 'all'}),
+        ('lay_flat', {'point': [13.5474, 8.7336, 0.0], 'normal': [0.0, 0.0, -1.0]}),
+        ('mirror_body', {'plane_point': [1.9004, 11.5798, 9.2045], 'plane_normal': [0, 0, 1], 'mode': 'join'}),
+        ('lay_flat', {'point': [29.5902, 27.1456, 9.4106], 'normal': [-0.8193, -0.5734, 0.0]}),
+        ('get_state', {}),
+    ],
+    [
+        ('new_shape', {'shape': 'gear'}),
+        ('lay_flat', {'point': [-46.7049, -52.1369, 2.3396], 'normal': [-0.6561, -0.7547, 0.0]}),
+        ('extrude_face', {'point': [34.1873, -22.431, 48.67], 'normal': [0.6561, 0.7547, -0.0], 'distance': 3.57}),
+        ('pattern_body', {'axis_point': [-8.7073, 0.2815, 26.897], 'axis': [-0.6561, -0.7547, -0.0], 'count': 4, 'angle': 360}),
+        ('bevel_outline', {'point': [12.0444, -17.7602, 25.0042], 'normal': [-0.6561, -0.7546, 0.0], 'size': 0.79, 'segments': 3}),
+        ('lay_flat', {'point': [-9.6679, 20.4632, -30.5141], 'normal': [0.6561, 0.7547, 0.0]}),
+        ('get_state', {}),
+    ],
+    [
+        ('import_3mf', {'path': 'tests/fixtures/bench_shelf.3mf'}),
+        ('shell_body', {'thickness': 1.4}),
+        ('mirror_body', {'plane_point': [0.0, 47.7003, 56.0871], 'plane_normal': [0, 0, 1], 'mode': 'join'}),
+        ('lay_flat', {'point': [3.2262, 199.6244, 2.7738], 'normal': [0.7071, 0.0, 0.7071]}),
+        ('get_state', {}),
+    ],
+    [
+        ('new_shape', {'shape': 'cube', 'size': 40}),
+        ('add_text', {'text': 'ZC', 'center': [39.5104, 1.3492, 40.0], 'normal': [0.0, 0.0, 1.0], 'height': 4.0, 'depth': 0.51}),
+        ('pattern_body', {'axis_point': [34.9431, 0.0, 29.9501], 'axis': [0, 1, 0], 'count': 2, 'angle': 150}),
+        ('bevel_outline', {'point': [2.8157, 0.0, 7.9417], 'normal': [0.0, -1.0, 0.0], 'size': 0.36, 'segments': 1}),
+        ('lay_flat', {'point': [53.6509, 38.3018, 67.4338], 'normal': [0.866, -0.0, 0.5]}),
+        ('get_state', {}),
+    ],
 ]
 
 fails = 0

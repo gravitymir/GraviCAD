@@ -3931,6 +3931,16 @@ function layFlatOnFace(n){
   const T = P => P.clone().applyMatrix4(M);
   pushHistory(snap);
   setMeshFromArray(out);
+  // поворот порвал тело: вершины в доле микрона друг от друга сошлись или
+  // разошлись — везём бережно, как transform_body (бит в бит с lay_flat в doc.rs)
+  const bad = () => [openEdgeCount() + nonManifoldEdgeCount(), foldKinds(mesh.geometry.attributes.position.array)[0]];
+  const now = bad();
+  if(now[0] || now[1]){
+    setMeshFromArray(pos);
+    const was = bad();
+    setMeshFromArray(out);
+    if((now[0] > was[0] || (now[0] === was[0] && now[1] > was[1])) && !movedWhole(pos, M)) setMeshFromArray(out);
+  }
   if(sideObjects.length){
     sideObjects = sideObjects.map(o => {
       const q = new Float32Array(o.pos.length);

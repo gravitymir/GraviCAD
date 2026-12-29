@@ -2686,7 +2686,17 @@ fn lay_flat(d: &mut Doc, a: &Json) -> Result<Json, String> {
         match j { Json::Obj(kv) => Json::Obj(kv.iter().map(|(k, v)| (k.clone(), f(k, v).unwrap_or_else(|| v.clone()))).collect()), _ => j.clone() }
     };
     d.push_undo(snap);
-    d.mesh = out;
+    let pos = std::mem::replace(&mut d.mesh, out);
+    // поворот порвал тело: вершины в доле микрона друг от друга сошлись или
+    // разошлись — везём бережно, как transform_body (stress --wide: 16
+    // случаев за ночь, ring 46800014 — 19 рваных рёбер)
+    let bad = |m: &[f32]| (tears(m), zc_core::fold_kinds(m).0);
+    let now = bad(&d.mesh);
+    if now != (0, 0) && now > bad(&pos) {
+        if let Some(w) = moved_whole(&pos, &m, d) {
+            d.mesh = w;
+        }
+    }
     if !objs.is_empty() {
         for o in objs.iter_mut() {
             o.mesh = o.mesh.chunks_exact(3).flat_map(|v| { let q = crate::xform::apply(&m, [v[0] as f64, v[1] as f64, v[2] as f64]); [q[0] as f32, q[1] as f32, q[2] as f32] }).collect();
@@ -7777,6 +7787,40 @@ mod tests {
             ("shell_body", r#"{"thickness": 1.5}"#),
             ("pattern_body", r#"{"axis_point": [15.5716, 37.9383, 6.7239], "axis": [0, 1, 0], "count": 5, "angle": 360}"#),
             ("pattern_body", r#"{"axis_point": [15.4189, 25.596, -9.9858], "axis": [0, 1, 0], "count": 5, "angle": 90}"#),
+        ]);
+    }
+    #[test]
+    fn laying_a_body_flat_keeps_it_whole() {
+        // стресс --wide: ring 46800014 (19 рваных рёбер), gear 43200012 (65),
+        // shelf 44000016, cube 47600007
+        chain_stays_whole(&[
+            ("new_shape", r#"{"shape": "cylinder", "size": 40, "height": 15}"#),
+            ("add_hole", r#"{"point": [20, 20, 15], "normal": [0, 0, 1], "diameter": 24, "depth": 15}"#),
+            ("bevel_outline", r#"{"point": [4, 20, 15], "normal": [0, 0, 1], "size": 1, "segments": 3, "outlines": "all"}"#),
+            ("lay_flat", r#"{"point": [13.5474, 8.7336, 0.0], "normal": [0.0, 0.0, -1.0]}"#),
+            ("mirror_body", r#"{"plane_point": [1.9004, 11.5798, 9.2045], "plane_normal": [0, 0, 1], "mode": "join"}"#),
+            ("lay_flat", r#"{"point": [29.5902, 27.1456, 9.4106], "normal": [-0.8193, -0.5734, 0.0]}"#),
+        ]);
+        chain_stays_whole(&[
+            ("new_shape", r#"{"shape": "gear"}"#),
+            ("lay_flat", r#"{"point": [-46.7049, -52.1369, 2.3396], "normal": [-0.6561, -0.7547, 0.0]}"#),
+            ("extrude_face", r#"{"point": [34.1873, -22.431, 48.67], "normal": [0.6561, 0.7547, -0.0], "distance": 3.57}"#),
+            ("pattern_body", r#"{"axis_point": [-8.7073, 0.2815, 26.897], "axis": [-0.6561, -0.7547, -0.0], "count": 4, "angle": 360}"#),
+            ("bevel_outline", r#"{"point": [12.0444, -17.7602, 25.0042], "normal": [-0.6561, -0.7546, 0.0], "size": 0.79, "segments": 3}"#),
+            ("lay_flat", r#"{"point": [-9.6679, 20.4632, -30.5141], "normal": [0.6561, 0.7547, 0.0]}"#),
+        ]);
+        chain_stays_whole(&[
+            ("import_3mf", r#"{"path": "tests/fixtures/bench_shelf.3mf"}"#),
+            ("shell_body", r#"{"thickness": 1.4}"#),
+            ("mirror_body", r#"{"plane_point": [0.0, 47.7003, 56.0871], "plane_normal": [0, 0, 1], "mode": "join"}"#),
+            ("lay_flat", r#"{"point": [3.2262, 199.6244, 2.7738], "normal": [0.7071, 0.0, 0.7071]}"#),
+        ]);
+        chain_stays_whole(&[
+            ("new_shape", r#"{"shape": "cube", "size": 40}"#),
+            ("add_text", r#"{"text": "ZC", "center": [39.5104, 1.3492, 40.0], "normal": [0.0, 0.0, 1.0], "height": 4.0, "depth": 0.51}"#),
+            ("pattern_body", r#"{"axis_point": [34.9431, 0.0, 29.9501], "axis": [0, 1, 0], "count": 2, "angle": 150}"#),
+            ("bevel_outline", r#"{"point": [2.8157, 0.0, 7.9417], "normal": [0.0, -1.0, 0.0], "size": 0.36, "segments": 1}"#),
+            ("lay_flat", r#"{"point": [53.6509, 38.3018, 67.4338], "normal": [0.866, -0.0, 0.5]}"#),
         ]);
     }
     #[test]
