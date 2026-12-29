@@ -4580,6 +4580,12 @@ function polygonWithHolesTris(outer, holes, n){
   const got = out.reduce((s, [a, b, c]) => s + area2([P2(a), P2(b), P2(c)]), 0);
   return {tris: out, want, got};
 }
+// треугольники сетки списком точек — для selfCross
+function trisOfPos(pos){
+  const P = o => ({x: pos[o], y: pos[o+1], z: pos[o+2]}), out = [];
+  for(let i=0;i+8<pos.length;i+=9) out.push([P(i), P(i+3), P(i+6)]);
+  return out;
+}
 // поверхность проходит сквозь себя: ребро, концы которого дальше SHELL_COLLIDE
 // по разные стороны треугольника, идёт через него (как self_cross в shell.rs)
 function selfCross(tris){
@@ -20744,6 +20750,10 @@ async function zcExec(name, a){
     const what = [o1 > o0 ? (o1 - o0) + ' open edges' : '',
                   n1 > n0 ? (n1 - n0) + ' edges on three faces' : '',
                   f1 > f0 ? (f1 - f0) + ' folded edges' : ''].filter(Boolean);
+    // сдвиг ребра везёт грани без булевой: могли уйти сквозь чужую стенку
+    // (cylinder --wide 50200009; бит в бит с exec в doc.rs)
+    if(name === 'move_edge' && !what.length && selfCross(trisOfPos(mesh.geometry.attributes.position.array)) && !selfCross(trisOfPos(snap0.pos)))
+      what.push('a face goes through another wall');
     if(what.length){
       while(undoStack.length > u0) undo(true);
       applySnapshot(snap0);

@@ -3998,6 +3998,11 @@ function settleMesh(usedBool){
   };
   const score = () => [openEdgeCount() + nonManifoldEdgeCount(), foldKinds(mesh.geometry.attributes.position.array)[0]];
   const m2 = mesh.geometry.attributes.position.array.slice();
+  // лечилка не вправе менять объём: на массиве полого цилиндра она закрывала
+  // 6 дыр ценой внутренних стенок, и до Т-стыков с иглами, которые берут те
+  // же дыры, не доходило (cylinder --wide 51100002; бит в бит с doc.rs)
+  const v0 = meshVolumeOf(m2);
+  const whole = () => sameVolume(v0, meshVolumeOf(mesh.geometry.attributes.position.array));
   let healed = null, hs = null;
   if(openEdgeCount() > 0){
     // хвост с лечилкой дочищается, только если она не прибавила открытых и
@@ -4007,7 +4012,7 @@ function settleMesh(usedBool){
     profT('healAll', () => healAll());
     if(!(mesh.geometry.attributes.position.array.length === m2.length &&
          mesh.geometry.attributes.position.array.every((x, i) => x === m2[i])) &&
-       openEdgeCount() + nonManifoldEdgeCount() <= t0){
+       openEdgeCount() + nonManifoldEdgeCount() <= t0 && whole()){
       healed = finishTail(); hs = score();
     }
     setMeshFromArray(m2);
@@ -4022,7 +4027,7 @@ function settleMesh(usedBool){
     const h = geomCoreRun('zc_heal_all_keep_coplanar', m2);
     if(h){
       setMeshFromArray(h);
-      if(openEdgeCount() + nonManifoldEdgeCount() <= t0){ healed2 = finishTail(); hs2 = score(); }
+      if(openEdgeCount() + nonManifoldEdgeCount() <= t0 && whole()){ healed2 = finishTail(); hs2 = score(); }
     }
     setMeshFromArray(m2);
   }

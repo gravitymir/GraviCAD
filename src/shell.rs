@@ -304,7 +304,7 @@ const COLLIDE: f64 = 1e-3;
 /// лежат по разные стороны треугольника дальше `COLLIDE`, идёт через него.
 /// Контуры граней полости проверены каждый в своей плоскости, а дно кармана
 /// могло уйти за чужую стенку (stress --wide pyramid 16500000: на 1.2 мм).
-fn self_cross(tris: &[Tri]) -> bool {
+pub fn self_cross(tris: &[Tri]) -> bool {
     let bx: Vec<[f64; 6]> = tris
         .iter()
         .map(|t| {

@@ -1094,6 +1094,24 @@ CHAINS = [
         ('bevel_edges', {"edges": "all", "size": 0.1, "segments": 3}),
         ('get_state', {}),
     ],
+    # массив полого цилиндра из копий: лечилка не вправе менять объём
+    # (cylinder --wide 51100002)
+    [
+        ('new_shape', {"shape": "cylinder", "size": 40}),
+        ('shell_body', {"thickness": 1.5}),
+        ('pattern_body', {"axis_point": [15.5716, 37.9383, 6.7239], "axis": [0, 1, 0], "count": 5, "angle": 360}),
+        ('pattern_body', {"axis_point": [15.4189, 25.596, -9.9858], "axis": [0, 1, 0], "count": 5, "angle": 90}),
+        ('get_state', {}),
+    ],
+    # сдвиг ребра сквозь чужую стенку — отказ (cylinder --wide 50200009)
+    [
+        ('new_shape', {"shape": "cylinder", "size": 40}),
+        ('mirror_body', {"plane_point": [3.6992, 8.4739, 38.3988], "plane_normal": [-0.8315, -0.5556, 0.0], "mode": "join"}),
+        ('move_edge', {"point": [-6.772, -21.0735, 40.0], "distance": 1.91, "end": "straight"}),
+        ('get_state', {}),
+        ('pattern_body', {"axis_point": [12.5149, 38.5348, 9.1633], "axis": [-0.3214, 0.9469, 0.0], "count": 5, "angle": 150}),
+        ('get_state', {}),
+    ],
 ]
 
 fails = 0

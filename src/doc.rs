@@ -1590,6 +1590,14 @@ fn settle(m2: Vec<f32>, used_bool: bool, lock: &zc_core::Lock) -> Vec<f32> {
         m
     };
     let score = |m: &[f32]| (zc_core::open_edge_count(m) + zc_core::non_manifold_edge_count(m), zc_core::fold_kinds(m).0);
+    // И только если объём тот же: на массиве полого цилиндра (cylinder
+    // --wide 51100002) она закрывала 6 дыр ценой внутренних стенок —
+    // 147668 → 216223 мм³, 179566 → 16414 треугольников. Такой итог
+    // отклоняли уже после хвостов (mend, apply_body_transform), а Т-стыки и
+    // иглы, которые закрывают те же дыры при верном объёме, не запускались:
+    // дыр будто бы уже не было
+    let v0 = mesh_volume(&m2);
+    let whole = |h: &Vec<f32>| same_volume(v0, mesh_volume(h));
     // Хвост с лечилкой дочищается, только если она не прибавила открытых и
     // немногообразных рёбер: на 35/07 её heal_coplanar_overlaps делал из 3
     // открытых 1279, и tidy_after_bool с fix_fold_pairs секунды тратились
@@ -1599,7 +1607,7 @@ fn settle(m2: Vec<f32>, used_bool: bool, lock: &zc_core::Lock) -> Vec<f32> {
     // чистка после неё закрывала все)
     let heal = |m2: &[f32]| if zc_core::open_edge_count(m2) > 0 {
         let t0 = tears(m2);
-        zc_core::heal_all(m2).filter(|h| tears(h) <= t0).map(&finish)
+        zc_core::heal_all(m2).filter(|h| tears(h) <= t0 && whole(h)).map(&finish)
     } else {
         None
     };
@@ -1609,7 +1617,7 @@ fn settle(m2: Vec<f32>, used_bool: bool, lock: &zc_core::Lock) -> Vec<f32> {
     // друга (поворот после среза, final --seed 103 --first 18: дыра 1.3 мм²)
     let heal2 = |m2: &[f32], healed: &Option<Vec<f32>>| if zc_core::open_edge_count(m2) > 0 && healed.as_ref().map_or(true, |h| tears(h) > 0) {
         let t0 = tears(m2);
-        zc_core::heal_all_keep_coplanar(m2).filter(|h| tears(h) <= t0).map(&finish)
+        zc_core::heal_all_keep_coplanar(m2).filter(|h| tears(h) <= t0 && whole(h)).map(&finish)
     } else {
         None
     };
@@ -6856,6 +6864,14 @@ fn exec(d: &mut Doc, name: &str, args: &Json) -> Result<Json, String> {
             if f1 > f0 {
                 what.push(format!("{} folded edges", f1 - f0));
             }
+            // сдвиг ребра везёт грани без булевой, и они могли уйти сквозь
+            // чужую стенку: сетка цела, дыр и загибов нет, а следующая булева
+            // резала такое тело на плёнки (cylinder --wide 50200009: массив
+            // давал 3 загиба при любом сдвиге копий)
+            if name == "move_edge" && what.is_empty() && crate::shell::self_cross(&tris_of(&d.mesh))
+                && !snap0.as_ref().is_some_and(|s| crate::shell::self_cross(&tris_of(&s.mesh))) {
+                what.push("a face goes through another wall".into());
+            }
             if what.is_empty() {
                 Ok(r)
             } else {
@@ -7751,6 +7767,30 @@ mod tests {
             ("bevel_outline", r#"{"point": [10.8601, 181.2512, 0.0], "normal": [-0.0, -0.0, -1.0], "size": 0.45, "segments": 1}"#),
             ("pattern_body", r#"{"axis_point": [13.9968, 18.8287, 0.6], "axis": [0.0, 0.0, 1.0], "count": 5, "angle": 90}"#),
         ]);
+    }
+    #[test]
+    fn a_pattern_of_a_patterned_hollow_cylinder_keeps_its_walls() {
+        // стресс --wide, cylinder 51100002: heal_all закрывала дыры ценой
+        // внутренних стенок, массив шёл по копии и рвался (345 с)
+        chain_stays_whole(&[
+            ("new_shape", r#"{"shape": "cylinder", "size": 40}"#),
+            ("shell_body", r#"{"thickness": 1.5}"#),
+            ("pattern_body", r#"{"axis_point": [15.5716, 37.9383, 6.7239], "axis": [0, 1, 0], "count": 5, "angle": 360}"#),
+            ("pattern_body", r#"{"axis_point": [15.4189, 25.596, -9.9858], "axis": [0, 1, 0], "count": 5, "angle": 90}"#),
+        ]);
+    }
+    #[test]
+    fn an_edge_does_not_move_through_another_wall() {
+        // стресс --wide, cylinder 50200009: сетка цела, но грань ушла
+        // сквозь соседнюю стенку
+        let mut d = Doc::empty(0);
+        let run = |d: &mut Doc, t: &str, a: &str| exec(d, t, &Json::parse(a).unwrap());
+        run(&mut d, "new_shape", r#"{"shape": "cylinder", "size": 40}"#).unwrap();
+        run(&mut d, "mirror_body", r#"{"plane_point": [3.6992, 8.4739, 38.3988], "plane_normal": [-0.8315, -0.5556, 0.0], "mode": "join"}"#).unwrap();
+        let (before, undo) = (d.mesh.clone(), d.undo.len());
+        let e = run(&mut d, "move_edge", r#"{"point": [-6.772, -21.0735, 40.0], "distance": 1.91, "end": "straight"}"#).unwrap_err();
+        assert!(e.contains("goes through another wall"), "{e}");
+        assert!(d.mesh == before && d.undo.len() == undo);
     }
     #[test]
     fn a_bevel_of_all_plate_edges_is_batched() {
