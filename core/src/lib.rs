@@ -42,6 +42,8 @@ pub use earcut::triangulate_shape;
 pub use chord::{split_chords, split_mesh_by_chord};
 mod collinear;
 mod cracks;
+mod films;
+pub use films::has_film;
 pub use cracks::{non_manifold_edge_count, turned_edge_count, boundary_loops, close_sliver_holes, drop_flap_slivers, heal_all, heal_all_keep_coplanar, heal_cracks, open_edge_count, remove_inverted_shells, weld_open_vertices};
 pub use collinear::{collapse_collinear_vertices, collapse_fold_ridges, refan_sliver_strips, weld_fold_vertices, weld_vertices, Protect};
 mod coplanar;
@@ -1129,6 +1131,12 @@ mod ffi {
         let (f, w) = IN.with(|b| super::fold_kinds(&b.borrow()));
         STAT.with(|c| c.set(w));
         f
+    }
+
+    // hasFilm: плёнка между двумя стенками (films.rs)
+    #[unsafe(no_mangle)]
+    pub extern "C" fn zc_has_film() -> usize {
+        IN.with(|b| super::has_film(&b.borrow()) as usize)
     }
 
     #[unsafe(no_mangle)]

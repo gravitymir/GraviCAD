@@ -1826,6 +1826,9 @@ fn join_whole(pos: &[f32], body: &[usize], cur: &[[V3; 3]], mats: &[crate::xform
     // Ok(Err(n)) — попытка не годится, n дефектов; Err — вход не годится
     // вовсе. Объём сверяется с первой попыткой
     // Второе у готового тела — легло ли оно на сетку, если её просили
+    // плёнка между копией и телом: копия встала гранью к грани
+    let film0 = std::cell::OnceCell::new();
+    let film = |u: &[f32]| zc_core::has_film(u) && !*film0.get_or_init(|| zc_core::has_film(pos));
     let attempt = |k: u32, v0: Option<f64>| -> (f64, Result<Result<(Vec<f32>, bool), usize>, ()>) {
         let Some(u) = zc_core::join_copies(&base, &part, &m, k) else { return (0.0, Err(())) };
         let v = mesh_volume(&u);
@@ -1859,10 +1862,16 @@ fn join_whole(pos: &[f32], body: &[usize], cur: &[[V3; 3]], mats: &[crate::xform
             return (v, Ok(Ok(match g { Some(g) => (g, true), None => (u, !grid) })));
         }
     };
+    // целое, но с плёнкой: берётся, если без неё не вышло ни у одной попытки
+    let mut filmed = None;
     let (v0, mut least) = if first {
         let (v0, r) = attempt(0, None);
         match r.ok()? {
-            Ok((u, _)) => return Some(u),
+            Ok((u, _)) if !film(&u) => return Some(u),
+            Ok((u, _)) => {
+                filmed = Some(u);
+                (v0, 0)
+            }
             Err(n) => (v0, n),
         }
     } else {
@@ -1879,6 +1888,7 @@ fn join_whole(pos: &[f32], body: &[usize], cur: &[[V3; 3]], mats: &[crate::xform
     for r in if first { wave(&[1, 2, 3]) } else { Vec::new() } {
         // отказ при округлении копий — не конец: остальным оно не мешает
         match r {
+            Ok(Ok((u, _))) if film(&u) => { filmed.get_or_insert(u); }
             Ok(Ok((u, true))) => return Some(u),
             Ok(Ok((u, false))) => { spare.get_or_insert(u); }
             Ok(Err(n)) => least = least.min(n),
@@ -1886,9 +1896,9 @@ fn join_whole(pos: &[f32], body: &[usize], cur: &[[V3; 3]], mats: &[crate::xform
         }
     }
     if !extra || grid || least > JOIN_EXTRA_BAD {
-        return spare;
+        return spare.or(filmed);
     }
-    JOIN_EXTRA.iter().find_map(|ks| wave(ks).into_iter().find_map(|r| Some(r.ok()?.ok()?.0)))
+    JOIN_EXTRA.iter().find_map(|ks| wave(ks).into_iter().find_map(|r| Some(r.ok()?.ok()?.0).filter(|u| !film(u)))).or(filmed)
 }
 
 /// шаг ключа вершины (`key_of`), мм, и куда отводить вершину, если место занято
@@ -3224,6 +3234,10 @@ fn extrude_face(d: &mut Doc, a: &Json) -> Result<Json, String> {
         return reply(d);
     }
     let tri_list = |pos: &[f32]| face::tris_of(pos);
+    // вытянутая грань прошла стенкой сквозь соседа: объём сходится, дыр нет,
+    // а тело пересекает себя (pyramid --wide 36000018, 44300013: на 2.6 и
+    // 4.2 мм) — такое считает булева
+    let went_through = |d: &Doc| crate::shell::self_cross(&tris_of(&d.mesh)) && !crate::shell::self_cross(&tris_of(&snap_pos));
     if sheet || (op == "join" && applied < 0.0) || (op == "cut" && applied > 0.0) {
         let (lo, hi) = (applied.min(0.0), applied.max(0.0));
         if sheet && op == "cut" {
@@ -3264,10 +3278,10 @@ fn extrude_face(d: &mut Doc, a: &Json) -> Result<Json, String> {
         // extrudeAddedFolds: грань куба, вдавленная целиком, — боковые стенки
         // ложились на соседние грани плёнкой нулевой толщины (4 загиба)
         let added_folds = |d: &Doc| zc_core::folded_edge_count(&d.mesh) > zc_core::folded_edge_count(&snap_pos);
-        let mut done = prism_clear && extrude_looks_clean(d, &snap_pos, applied, area) && !added_folds(d);
+        let mut done = prism_clear && extrude_looks_clean(d, &snap_pos, applied, area) && !added_folds(d) && !went_through(d);
         if !done && prism_clear {
             heal_all(d);
-            done = extrude_looks_clean(d, &snap_pos, applied, area) && !added_folds(d);
+            done = extrude_looks_clean(d, &snap_pos, applied, area) && !added_folds(d) && !went_through(d);
         }
         if !done {
             // commitPocketCSG: тело минус призма лоскута
@@ -3288,7 +3302,8 @@ fn extrude_face(d: &mut Doc, a: &Json) -> Result<Json, String> {
         cleanup(d);
         let clean = prism_clear
             && extrude_looks_clean(d, &snap_pos, applied, area)
-            && zc_core::folded_edge_count(&d.mesh) <= zc_core::folded_edge_count(&snap_pos);
+            && zc_core::folded_edge_count(&d.mesh) <= zc_core::folded_edge_count(&snap_pos)
+            && !went_through(d);
         if !clean {
             // Pad: тело до операции плюс призма поднятия
             let mut padded = false;
@@ -7788,6 +7803,54 @@ mod tests {
             ("pattern_body", r#"{"axis_point": [15.5716, 37.9383, 6.7239], "axis": [0, 1, 0], "count": 5, "angle": 360}"#),
             ("pattern_body", r#"{"axis_point": [15.4189, 25.596, -9.9858], "axis": [0, 1, 0], "count": 5, "angle": 90}"#),
         ]);
+    }
+    #[test]
+    fn an_extruded_wall_does_not_go_through_a_neighbour() {
+        // стресс --wide, pyramid 36000018 и 44300013: массив давал загибы
+        chain_stays_whole(&[
+            ("new_shape", r#"{"shape": "pyramid", "size": 40}"#),
+            ("add_hole", r#"{"point": [37.374, 32.1074, 5.2521], "normal": [0.8944, -0.0, 0.4472], "diameter": 5.3, "depth": 2.7}"#),
+            ("bevel_edges", r#"{"edges": "along_x", "size": 1.06, "segments": 1}"#),
+            ("extrude_face", r#"{"point": [18.1899, 7.06, 14.12], "normal": [0.0, -0.8944, 0.4472], "distance": -5.23}"#),
+            ("revolve_profile", r#"{"profile": [[14.992, 19.8796, 27.748], [14.992, 21.6082, 27.748], [12.3753, 21.6082, 29.0563], [12.3753, 19.8796, 29.0563]], "axis_point": [14.0976, 18.686, 28.1952], "axis_direction": [-0.8944, 0.0, 0.4472], "segments": 32, "operation": "join"}"#),
+            ("pattern_body", r#"{"axis_point": [15.8691, 24.2558, 0.0], "axis": [0.0, 0.0, -1.0], "count": 5, "angle": 150}"#),
+        ]);
+        chain_stays_whole(&[
+            ("new_shape", r#"{"shape": "pyramid", "size": 40}"#),
+            ("lay_flat", r#"{"point": [12.4995, 18.6573, 24.9989], "normal": [-0.8944, 0.0, 0.4472]}"#),
+            ("undo", r#"{}"#),
+            ("cut_through", r#"{"point": [22.1857, 39.1882, 1.6237], "normal": [0.0, 0.8944, 0.4472]}"#),
+            ("extrude_face", r#"{"point": [5.9164, 12.5398, 1.0883], "normal": [0.9129, 0.1826, -0.3651], "distance": 4.03}"#),
+            ("pattern_body", r#"{"axis_point": [19.2434, 22.8529, 28.6081], "axis": [0.9129, 0.1826, -0.3651], "count": 5, "angle": 90}"#),
+        ]);
+        let mut d = Doc::empty(0);
+        for (t, a) in [("new_shape", r#"{"shape": "pyramid", "size": 40}"#),
+            ("cut_through", r#"{"point": [22.1857, 39.1882, 1.6237], "normal": [0.0, 0.8944, 0.4472]}"#),
+            ("extrude_face", r#"{"point": [5.9164, 12.5398, 1.0883], "normal": [0.9129, 0.1826, -0.3651], "distance": 4.03}"#)] {
+            exec(&mut d, t, &Json::parse(a).unwrap()).unwrap();
+        }
+        assert!(!crate::shell::self_cross(&tris_of(&d.mesh)));
+    }
+    #[test]
+    fn a_copy_standing_face_to_face_leaves_no_film() {
+        // стресс --wide, pyramid 52200013 и 50700008: плёнка между копиями
+        chain_stays_whole(&[
+            ("new_shape", r#"{"shape": "pyramid", "size": 40}"#),
+            ("pattern_body", r#"{"axis_point": [6.5609, 13.2409, 13.1219], "axis": [0, 1, 0], "count": 2, "angle": 360}"#),
+            ("add_text", r#"{"text": "OK", "center": [-9.7515, 25.6686, -2.4188], "normal": [0.0, 0.8944, -0.4472], "height": 7.6, "depth": 0.7}"#),
+            ("transform_body", r#"{"move": [0.41, 4.08, 2.75], "copies": 1}"#),
+        ]);
+        chain_stays_whole(&[
+            ("new_shape", r#"{"shape": "pyramid", "size": 40}"#),
+            ("shell_body", r#"{"thickness": 1.3}"#),
+            ("cut_through", r#"{"point": [8.816, 20.5537, 1.3], "normal": [0.0, 0.0, 1.0]}"#),
+            ("pattern_body", r#"{"axis_point": [6.7241, 27.1807, 10.5419], "axis": [0, 1, 0], "count": 2, "angle": 360}"#),
+            ("mirror_body", r#"{"plane_point": [31.1652, 3.3734, 3.8407], "plane_normal": [0.0, 0.8944, -0.4472], "mode": "join"}"#),
+        ]);
+        let mut d = Doc::empty(0);
+        exec(&mut d, "new_shape", &Json::parse(r#"{"shape": "pyramid", "size": 40}"#).unwrap()).unwrap();
+        exec(&mut d, "pattern_body", &Json::parse(r#"{"axis_point": [6.5609, 13.2409, 13.1219], "axis": [0, 1, 0], "count": 2, "angle": 360}"#).unwrap()).unwrap();
+        assert!(!zc_core::has_film(&d.mesh));
     }
     #[test]
     fn laying_a_body_flat_keeps_it_whole() {

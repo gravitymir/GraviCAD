@@ -10853,7 +10853,10 @@ function extrudeLooksClean(snapPos, applied, patchArea){
   // вывернуто. Такой результат не берём — вычитание сделает BSP честно
   if(want <= 0.5) return false;
   const got = meshVolumeOf(mesh.geometry.attributes.position.array);
-  return Math.abs(got - want) < Math.max(0.5, Math.abs(applied) * patchArea * 0.002);
+  if(!(Math.abs(got - want) < Math.max(0.5, Math.abs(applied) * patchArea * 0.002))) return false;
+  // вытянутая грань прошла стенкой сквозь соседа: объём сходится, а тело
+  // пересекает себя — считает булева (went_through в doc.rs)
+  return !selfCross(trisOfPos(mesh.geometry.attributes.position.array)) || selfCross(trisOfPos(snapPos));
 }
 // сколько рёбер сетки встречается ровно один раз (дыры/Т-стыки).
 // Ключи СТРОГИЕ (0.001): keyOf с шагом 0.01 «склеивает» реальные щели,

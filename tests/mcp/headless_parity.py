@@ -1146,6 +1146,41 @@ CHAINS = [
         ('lay_flat', {'point': [53.6509, 38.3018, 67.4338], 'normal': [0.866, -0.0, 0.5]}),
         ('get_state', {}),
     ],
+    # выдавливание сквозь соседа и копия гранью к грани (pyramid --wide)
+    [
+        ('new_shape', {'shape': 'pyramid', 'size': 40}),
+        ('add_hole', {'point': [37.374, 32.1074, 5.2521], 'normal': [0.8944, -0.0, 0.4472], 'diameter': 5.3, 'depth': 2.7}),
+        ('bevel_edges', {'edges': 'along_x', 'size': 1.06, 'segments': 1}),
+        ('extrude_face', {'point': [18.1899, 7.06, 14.12], 'normal': [0.0, -0.8944, 0.4472], 'distance': -5.23}),
+        ('revolve_profile', {'profile': [[14.992, 19.8796, 27.748], [14.992, 21.6082, 27.748], [12.3753, 21.6082, 29.0563], [12.3753, 19.8796, 29.0563]], 'axis_point': [14.0976, 18.686, 28.1952], 'axis_direction': [-0.8944, 0.0, 0.4472], 'segments': 32, 'operation': 'join'}),
+        ('pattern_body', {'axis_point': [15.8691, 24.2558, 0.0], 'axis': [0.0, 0.0, -1.0], 'count': 5, 'angle': 150}),
+        ('get_state', {}),
+    ],
+    [
+        ('new_shape', {'shape': 'pyramid', 'size': 40}),
+        ('lay_flat', {'point': [12.4995, 18.6573, 24.9989], 'normal': [-0.8944, 0.0, 0.4472]}),
+        ('undo', {}),
+        ('cut_through', {'point': [22.1857, 39.1882, 1.6237], 'normal': [0.0, 0.8944, 0.4472]}),
+        ('extrude_face', {'point': [5.9164, 12.5398, 1.0883], 'normal': [0.9129, 0.1826, -0.3651], 'distance': 4.03}),
+        ('pattern_body', {'axis_point': [19.2434, 22.8529, 28.6081], 'axis': [0.9129, 0.1826, -0.3651], 'count': 5, 'angle': 90}),
+        ('get_state', {}),
+    ],
+    [
+        ('new_shape', {'shape': 'pyramid', 'size': 40}),
+        ('pattern_body', {'axis_point': [6.5609, 13.2409, 13.1219], 'axis': [0, 1, 0], 'count': 2, 'angle': 360}),
+        ('add_text', {'text': 'OK', 'center': [-9.7515, 25.6686, -2.4188], 'normal': [0.0, 0.8944, -0.4472], 'height': 7.6, 'depth': 0.7}),
+        ('transform_body', {'move': [0.41, 4.08, 2.75], 'copies': 1}),
+        ('get_state', {}),
+    ],
+    [
+        ('new_shape', {'shape': 'pyramid', 'size': 40}),
+        ('shell_body', {'thickness': 1.3}),
+        ('bevel_outline', {'point': [8.0748, 6.2685, 9.6308], 'normal': [0.0, 0.8944, -0.4472], 'size': 0.72, 'segments': 2, 'outlines': 'holes'}),
+        ('cut_through', {'point': [8.816, 20.5537, 1.3], 'normal': [0.0, 0.0, 1.0]}),
+        ('pattern_body', {'axis_point': [6.7241, 27.1807, 10.5419], 'axis': [0, 1, 0], 'count': 2, 'angle': 360}),
+        ('mirror_body', {'plane_point': [31.1652, 3.3734, 3.8407], 'plane_normal': [0.0, 0.8944, -0.4472], 'mode': 'join'}),
+        ('get_state', {}),
+    ],
 ]
 
 fails = 0

@@ -4289,8 +4289,12 @@ function joinWhole(pos, body, cur, mats, grid = false, first = true, extra = fal
     v0 = meshVolumeOf(u);
     least = 0;
   }
+  // копия встала гранью к грани и не срослась — между ними плёнка: такое тело
+  // берётся, если без неё не вышло ни у одной попытки (has_film в ядре)
+  let filmed = null, film0 = null;
+  const film = a => geomCoreCall('zc_has_film', a) > 0 && !(film0 ??= geomCoreCall('zc_has_film', pos) > 0);
   for(const k of [...(first ? [0, 1, 2, 3] : []), ...JOIN_EXTRA]){
-    if(k === JOIN_EXTRA[0] && (!extra || grid || least > JOIN_EXTRA_BAD)) return spare;
+    if(k === JOIN_EXTRA[0] && (!extra || grid || least > JOIN_EXTRA_BAD)) return spare || filmed;
     const u = profT('bool', () => joinCopiesOrNull(base, part, mats, k));
     if(!u){ if(k === 0) return null; continue; }
     const vol = meshVolumeOf(u);
@@ -4311,11 +4315,12 @@ function joinWhole(pos, body, cur, mats, grid = false, first = true, extra = fal
     // (больше JOIN_GRID_FOLDS загибов лечилки не снимали — берём без сетки)
     const gp = w.out.map(x => Math.fround(Math.round(x*1000) / 1000) + 0);
     const g = foldKinds(gp)[0] > JOIN_GRID_FOLDS ? null : good(gp);
-    if(g && g.list) return g.list;
-    if(!grid || k === 0) return w.list;
+    const on = g && g.list ? g : w;
+    if(film(on.out)){ filmed = filmed || on.list; if(k === 0) least = 0; continue; }
+    if(on === g || !grid || k === 0) return on.list;
     spare = spare || w.list;
   }
-  return null;
+  return filmed;
 }
 // тело с копией осталось с дефектами — соединить без промежуточного
 // округления (joinWhole); true — вышло целым и принято (бит в бит с doc.rs)
