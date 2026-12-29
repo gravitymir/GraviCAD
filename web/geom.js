@@ -4343,7 +4343,14 @@ function joinTail(pos, body, mats){
 // зеркала остаются где были; join — тело с дефектами соединить заново.
 // Ответ — {arr, engine, gap}, arr остаётся текущей сеткой; gap — щель до
 // лестницы лечилок (fold_gap0 в doc.rs)
+let bodyMoveOne = {pos: null, one: null}; // повторы bodyMove берут готовое
 function bodyMove(pos, body, mats, keep, many = mats.length > 1, pin = true, extra = many, join = true){
+  // копия всей модели из утопленных друг в друга тел: копируется и
+  // соединяется цельное тело (unite_shells в ядре, бит в бит с doc.rs)
+  if(keep && body.length === pos.length / 9 && geomRustOn()){
+    if(bodyMoveOne.pos !== pos) bodyMoveOne = {pos, one: geomCoreRun('zc_unite_shells', pos)};
+    if(bodyMoveOne.one){ pos = bodyMoveOne.one; body = Array.from({length: pos.length / 9}, (_, i) => i); }
+  }
   const nT = pos.length / 9;
   setMeshFromArray(pos);
   profMark(null);
@@ -4437,6 +4444,7 @@ function bodyMove(pos, body, mats, keep, many = mats.length > 1, pin = true, ext
 // (transform_body в doc.rs), null — без повторов. Ответ — {arr, engine, mats}:
 // mats — матрицы, с которыми вышло лучшее тело, по ним едут линии и покраска
 function bodyMoveBest(pos, body, mats, keep, many, retry){
+  bodyMoveOne = {pos: null, one: null}; // массив могли править на месте
   const bad = () => openEdgeCount() + nonManifoldEdgeCount();
   const folds = () => foldKinds(mesh.geometry.attributes.position.array)[0];
   const slit = !!retry && retry.kind === 'slit';

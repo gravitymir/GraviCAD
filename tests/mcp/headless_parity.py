@@ -1181,6 +1181,17 @@ CHAINS = [
         ('mirror_body', {'plane_point': [31.1652, 3.3734, 3.8407], 'plane_normal': [0.0, 0.8944, -0.4472], 'mode': 'join'}),
         ('get_state', {}),
     ],
+    # модель из утопленных друг в друга тел (шаг 5 их срезал): копия, массив,
+    # зеркало берут её одним телом (unite_shells); --wide shelf 49800011, 41300009
+    [('import_3mf', {'path': 'tests/fixtures/bench_shelf.3mf'}),
+     ('delete_step', {'index': 5}),
+     ('transform_body', {'move': [4.09, -4.83, 3.67], 'copies': 1})],
+    [('import_3mf', {'path': 'tests/fixtures/bench_shelf.3mf'}),
+     ('delete_step', {'index': 5}),
+     ('mirror_body', {'plane_point': [109.3, 100, 20], 'plane_normal': [1, 0, 0], 'mode': 'join'})],
+    [('import_3mf', {'path': 'tests/fixtures/bench_shelf.3mf'}),
+     ('delete_step', {'index': 5}),
+     ('pattern_body', {'axis_point': [62.1276, 159.2988, 0.0], 'axis': [0, 0, 1], 'count': 3, 'angle': 360})],
 ]
 
 fails = 0

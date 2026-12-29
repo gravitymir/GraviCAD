@@ -2075,9 +2075,19 @@ fn apply_body_transform(d: &mut Doc, tris: Option<Vec<usize>>, mats: &[crate::xf
     for &t in &body {
         in_body[t] = true;
     }
+    // копия всей модели из утопленных друг в друга тел: копируется и
+    // соединяется цельное тело (unite_shells). Линии, краски и поверхности
+    // ниже ищутся на прежней сетке — pos0, body0, in_body0
+    let (pos0, body0, in_body0) = (pos, body, in_body);
+    let one = if keep && body0.len() == nt && zc_core::bool_engine() == "boolmesh" { zc_core::unite_shells(&pos0) } else { None };
+    let (pos, body, in_body) = match one {
+        Some(u) => { let n = u.len() / 9; (u, (0..n).collect(), vec![true; n]) }
+        None => (pos0.clone(), body0.clone(), in_body0.clone()),
+    };
+    let nt = pos.len() / 9;
     let v = |o: usize| [pos[o] as f64, pos[o + 1] as f64, pos[o + 2] as f64];
     let mut cur: Vec<[V3; 3]> = (0..nt).filter(|&t| keep || !in_body[t]).map(|t| [v(t * 9), v(t * 9 + 3), v(t * 9 + 6)]).collect();
-    let v0 = mesh_volume(&pos);
+    let v0 = mesh_volume(&pos0);
     let snap = d.snap();
     let mut used_bool = false;
     // массив: сначала все копии разом, с одним округлением в конце
@@ -2173,10 +2183,10 @@ fn apply_body_transform(d: &mut Doc, tris: Option<Vec<usize>>, mats: &[crate::xf
         return Err("the result is empty".into());
     }
     // линии и жёсткие рёбра на теле: концы и середина лежат на его треугольниках
-    let mut bbox = crate::xform::body_box(&pos, &body);
+    let mut bbox = crate::xform::body_box(&pos0, &body0);
     bbox.expand(0.05);
     let near = std::cell::OnceCell::new();
-    let on_body = |p: V3| bbox.contains(p) && near.get_or_init(|| crate::xform::OnTris::new(&pos, &mut body.iter().copied())).has(p);
+    let on_body = |p: V3| bbox.contains(p) && near.get_or_init(|| crate::xform::OnTris::new(&pos0, &mut body0.iter().copied())).has(p);
     let seg_on = |a: V3, b: V3| on_body(a) && on_body(b) && on_body(scale_v(add_v(a, b), 0.5));
     let move_segs = |list: &Json| -> Json {
         let Json::Arr(items) = list else { return list.clone() };
@@ -2200,7 +2210,7 @@ fn apply_body_transform(d: &mut Doc, tris: Option<Vec<usize>>, mats: &[crate::xf
     };
     let new_guides = move_segs(&d.guides);
     let new_hard = move_segs(&d.hard);
-    let (new_paints, new_surfs) = move_paints_surfs(d, &pos, &body, &in_body, mats, keep);
+    let (new_paints, new_surfs) = move_paints_surfs(d, &pos0, &body0, &in_body0, mats, keep);
     let arr: Vec<f32> = cur.iter().flat_map(|t| t.iter().flat_map(|q| [q[0] as f32, q[1] as f32, q[2] as f32])).collect();
     d.push_undo(snap);
     let mut m2 = arr.clone();
@@ -7851,6 +7861,22 @@ mod tests {
         exec(&mut d, "new_shape", &Json::parse(r#"{"shape": "pyramid", "size": 40}"#).unwrap()).unwrap();
         exec(&mut d, "pattern_body", &Json::parse(r#"{"axis_point": [6.5609, 13.2409, 13.1219], "axis": [0, 1, 0], "count": 2, "angle": 360}"#).unwrap()).unwrap();
         assert!(!zc_core::has_film(&d.mesh));
+    }
+    #[test]
+    fn a_model_of_sunken_bodies_is_copied_as_one() {
+        // стресс --wide, shelf 49800011 и 41300009: накладки на торце полки
+        // утоплены в неё и не сращены; вырез (шаг 5) их срезал, без него
+        // копия и массив соединяли тело, пересекающее само себя
+        for (cmd, args) in [("transform_body", r#"{"move": [4.09, -4.83, 3.67], "copies": 1}"#),
+            ("mirror_body", r#"{"plane_point": [109.3, 100, 20], "plane_normal": [1, 0, 0], "mode": "join"}"#)] {
+            let mut d = Doc::empty(0);
+            import_3mf(&mut d, &Json::parse(r#"{"path": "tests/fixtures/bench_shelf.3mf"}"#).unwrap()).unwrap();
+            exec(&mut d, "delete_step", &Json::parse(r#"{"index": 5}"#).unwrap()).unwrap();
+            assert!(crate::shell::self_cross(&tris_of(&d.mesh)));
+            exec(&mut d, cmd, &Json::parse(args).unwrap()).unwrap();
+            assert_eq!((tears(&d.mesh), zc_core::fold_kinds(&d.mesh).0), (0, 0), "{cmd}");
+            assert!(!crate::shell::self_cross(&tris_of(&d.mesh)), "{cmd}");
+        }
     }
     #[test]
     fn laying_a_body_flat_keeps_it_whole() {

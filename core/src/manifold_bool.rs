@@ -1118,6 +1118,88 @@ pub fn join_copies(base: &[f64], body: &[f64], mats: &[f64], attempt: u32) -> Op
     Some(tris.iter().flatten().flat_map(|&v| ps[v].map(|x| x as f32 + 0.0)).collect())
 }
 
+/// Модель из нескольких тел, утопленных друг в друга (накладки на торце
+/// полки: 12 тел на 0.5 мм в стенке), — одним телом. Копия такой модели
+/// соединялась с ней, хотя та пересекает сама себя: загибы и минуты счёта
+/// (shelf --wide 41300009, 49800011, 53700018). `None` — тело одно, тела не
+/// заходят друг в друга (объём объединения равен сумме), есть полость или
+/// вышло не безупречно: модель остаётся какой была
+pub fn unite_shells(pos: &[f32]) -> Option<Vec<f32>> {
+    let tris: Vec<f64> = pos.iter().map(|&x| x as f64).collect();
+    let n = tris.len() / 9;
+    let mut ids: FxMap<K, usize> = FxMap::default();
+    let mut up: Vec<usize> = Vec::new();
+    fn root(up: &mut [usize], mut a: usize) -> usize {
+        while up[a] != a {
+            up[a] = up[up[a]];
+            a = up[a];
+        }
+        a
+    }
+    let mut at = Vec::with_capacity(n);
+    for t in tris.chunks_exact(9) {
+        let v = [0, 3, 6].map(|j| *ids.entry(key_of(t[j], t[j + 1], t[j + 2])).or_insert_with(|| { up.push(up.len()); up.len() - 1 }));
+        for j in 1..3 {
+            let (a, b) = (root(&mut up, v[0]), root(&mut up, v[j]));
+            up[a.max(b)] = a.min(b);
+        }
+        at.push(v[0]);
+    }
+    // тела — в порядке первого треугольника
+    let mut num: FxMap<usize, usize> = FxMap::default();
+    let mut shells: Vec<Vec<f64>> = Vec::new();
+    for (t, &v) in at.iter().enumerate() {
+        let r = root(&mut up, v);
+        let k = *num.entry(r).or_insert_with(|| { shells.push(Vec::new()); shells.len() - 1 });
+        shells[k].extend_from_slice(&tris[t * 9..t * 9 + 9]);
+    }
+    if shells.len() < 2 {
+        return None;
+    }
+    let bx: Vec<[f64; 6]> = shells.iter().map(|s| {
+        let mut b = [f64::MAX, f64::MAX, f64::MAX, f64::MIN, f64::MIN, f64::MIN];
+        for p in s.chunks_exact(3) {
+            for i in 0..3 {
+                b[i] = b[i].min(p[i]);
+                b[i + 3] = b[i + 3].max(p[i]);
+            }
+        }
+        b
+    }).collect();
+    let hit = |a: &[f64; 6], b: &[f64; 6]| (0..3).all(|i| a[i] < b[i + 3] && b[i] < a[i + 3]);
+    if !(0..bx.len()).any(|i| (0..i).any(|j| hit(&bx[i], &bx[j]))) {
+        return None;
+    }
+    let vol = |s: &[f64]| s.chunks_exact(9).map(|t| {
+        t[0] * (t[4] * t[8] - t[5] * t[7]) - t[1] * (t[3] * t[8] - t[5] * t[6]) + t[2] * (t[3] * t[7] - t[4] * t[6])
+    }).sum::<f64>() / 6.0;
+    let vols: Vec<f64> = shells.iter().map(|s| vol(s)).collect();
+    if vols.iter().any(|&v| v <= 0.0) {
+        return None;
+    }
+    let (sum, big) = (vols.iter().sum::<f64>(), vols.iter().fold(0.0, |a: f64, &b| a.max(b)));
+    let r = |p: [f64; 3]| p.map(|x| (x * 1e4).round() / 1e4 + 0.0);
+    let mut cur = solid_by(&shells[0], r)?;
+    cur.eps = cur.eps.max(1e-5);
+    for s in &shells[1..] {
+        let mut p = solid_by(s, r)?;
+        p.eps = p.eps.max(1e-5);
+        cur = engine(&cur, &p, OpType::Add)?;
+    }
+    let mut ps: Vec<[f64; 3]> = cur.ps.iter().map(|p| [p.x, p.y, p.z]).collect();
+    let mut idx: Vec<[usize; 3]> = cur.hs.chunks_exact(3).map(|h| [h[0].tail, h[1].tail, h[2].tail]).collect();
+    tidy_flat(&mut ps, &mut idx);
+    let raw: Vec<f64> = idx.iter().flatten().flat_map(|&v| ps[v]).collect();
+    let (v, tol) = (vol(&raw), 0.01f64.max(sum * 1e-6));
+    if !(v >= big - tol && v < sum - tol) || union_ray_misses(&tris, &raw) > JOIN_RAY_MISSES {
+        return None;
+    }
+    let good = |u: &Vec<f32>| crate::open_edge_count(u) == 0 && crate::non_manifold_edge_count(u) == 0 && crate::fold_kinds(u).0 == 0;
+    // на сетке 0.001, как сама модель; рвётся — без сетки
+    let grid: Vec<f32> = raw.iter().map(|&x| ((x * 1e3).round() / 1e3) as f32 + 0.0).collect();
+    Some(grid).filter(good).or_else(|| Some(raw.iter().map(|&x| x as f32 + 0.0).collect()).filter(good))
+}
+
 /// Движок булевых на сервере: 0 — exact (`mesh_boolean`), 1 — boolmesh с
 /// запасным exact. Во вкладке движок выбирает geom.js (GEOM_BOOL_ENGINE).
 static ENGINE: AtomicU8 = AtomicU8::new(1);
@@ -1259,6 +1341,19 @@ mod tests {
         assert!(solid(&slab).is_some());
         assert!(solid(&moved).is_none());
         assert!(join_copies(&slab, &slab, &m, 1).is_some());
+    }
+
+    /// утопленные друг в друга тела — одним; порознь или встык — не трогаем
+    #[test]
+    fn sunken_shells_become_one_body() {
+        let f = |v: &[f64]| v.iter().map(|&x| x as f32).collect::<Vec<f32>>();
+        let two = |x: f64| f(&[cube(0.0, 0.0, 0.0, 10.0), cube(x, 2.0, 3.0, 5.0)].concat());
+        let u = unite_shells(&two(7.0)).unwrap();
+        assert!((vol(&u) - 1050.0).abs() < 0.01, "{}", vol(&u));
+        assert_eq!(crate::open_edge_count(&u) + crate::non_manifold_edge_count(&u) + crate::fold_kinds(&u).0, 0);
+        assert!(unite_shells(&two(20.0)).is_none());
+        assert!(unite_shells(&two(10.0)).is_none());
+        assert!(unite_shells(&f(&cube(0.0, 0.0, 0.0, 10.0))).is_none());
     }
 
     /// лучи: целое объединение сходится, потерянный куб — нет
