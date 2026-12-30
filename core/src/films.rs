@@ -77,14 +77,18 @@ pub fn has_film(pos: &[f32]) -> bool {
         ts.push(T { p, n: [n[0] / l, n[1] / l, n[2] / l], lo, hi });
     }
     ts.sort_by(|a, b| a.lo[0].total_cmp(&b.lo[0]));
+    // габариты отдельно и подряд: соседей по X у грани тысячи, а отсев — по ним
+    let bx: Vec<[f64; 5]> = ts.iter().map(|t| [t.lo[0], t.lo[1], t.hi[1], t.lo[2], t.hi[2]]).collect();
     for (i, a) in ts.iter().enumerate() {
-        for b in &ts[i + 1..] {
-            if b.lo[0] > a.hi[0] + FILM_GAP {
+        let (x1, y0, y1, z0, z1) = (a.hi[0] + FILM_GAP, a.lo[1], a.hi[1] + FILM_GAP, a.lo[2], a.hi[2] + FILM_GAP);
+        for (j, b) in bx.iter().enumerate().skip(i + 1) {
+            if b[0] > x1 {
                 break;
             }
-            if b.lo[1] > a.hi[1] + FILM_GAP || a.lo[1] > b.hi[1] + FILM_GAP || b.lo[2] > a.hi[2] + FILM_GAP || a.lo[2] > b.hi[2] + FILM_GAP {
+            if (b[1] > y1) | (y0 > b[2] + FILM_GAP) | (b[3] > z1) | (z0 > b[4] + FILM_GAP) {
                 continue;
             }
+            let b = &ts[j];
             if dot(a.n, b.n) > -0.9999 {
                 continue;
             }

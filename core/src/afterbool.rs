@@ -51,12 +51,6 @@ fn vert_ids(pos: &[f32]) -> (Vec<[usize; 3]>, Vec<V3>) {
     let tt = (0..pos.len() / 9).map(|t| [cid[t * 3] as usize, cid[t * 3 + 1] as usize, cid[t * 3 + 2] as usize]).collect();
     (tt, pv)
 }
-/// полуребро a→b одним числом
-#[inline]
-fn hk(a: usize, b: usize) -> u64 {
-    (a as u64) << 32 | b as u64
-}
-
 #[inline]
 fn emit(out: &mut Vec<f32>, p: V3) {
     out.extend_from_slice(&[p[0] as f32, p[1] as f32, p[2] as f32]);
@@ -287,63 +281,26 @@ fn resolve_flat(arr: &[f32], needles: bool) -> Option<Vec<f32>> {
     Some(out)
 }
 
-/// Ребро (номера вершин из `corner_ids`) → первые два треугольника на нём
-/// в порядке обхода и сколько их всего: то же, что список треугольников
-/// ребра в `Map` geom.js, когда нужен только случай «ровно два». Ключи —
-/// одно u64 вместо пары троек i64, и без вектора на каждое ребро: на
-/// зеркале FINAL (235 тысяч треугольников) подсчёт загибов втрое быстрее
-type Pair = (u32, u32, u32);
-#[inline]
-fn edge_push(edges: &mut FxMap<u64, Pair>, cid: &[u32], t: usize) {
-    for e in 0..3 {
-        let (k1, k2) = (cid[t * 3 + e], cid[t * 3 + (e + 1) % 3]);
-        if k1 == k2 {
-            continue;
-        }
-        let p = edges.entry(crate::cracks::ek2(k1, k2)).or_insert((u32::MAX, u32::MAX, 0));
-        match p.2 {
-            0 => p.0 = t as u32,
-            1 => p.1 = t as u32,
-            _ => {}
-        }
-        p.2 += 1;
-    }
-}
-
-/// `foldedEdgeCount(pos)`: рёбра, где два треугольника смотрят навстречу.
-pub fn folded_edge_count(pos: &[f32]) -> usize {
-    let (cid, _) = crate::cracks::corner_ids(pos);
-    let mut edges: FxMap<u64, Pair> = FxMap::default();
-    edges.reserve(pos.len() / 6);
-    let mut nn: Vec<Option<V3>> = Vec::with_capacity(pos.len() / 9);
-    for t in 0..pos.len() / 9 {
-        let o = t * 9;
-        let f = |i: usize| pos[o + i] as f64;
+/// единичные нормали треугольников; None — вырожденный
+fn unit_normals(pos: &[f32]) -> Vec<Option<V3>> {
+    (0..pos.len() / 9).map(|t| {
+        let f = |i: usize| pos[t * 9 + i] as f64;
         let u = [f(3) - f(0), f(4) - f(1), f(5) - f(2)];
         let v = [f(6) - f(0), f(7) - f(1), f(8) - f(2)];
         let n = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
         let l2 = n[0] * n[0] + n[1] * n[1] + n[2] * n[2];
-        nn.push(if l2 > 1e-18 {
-            let l = l2.sqrt();
-            let s = 1.0 / if l == 0.0 { 1.0 } else { l };
+        if l2 > 1e-18 {
+            let s = 1.0 / l2.sqrt();
             Some([n[0] * s, n[1] * s, n[2] * s])
         } else {
             None
-        });
-        edge_push(&mut edges, &cid, t);
-    }
-    let mut n = 0;
-    for e in edges.values() {
-        if e.2 == 2 {
-            let l = [e.0 as usize, e.1 as usize];
-            if let (Some(a), Some(b)) = (nn[l[0]], nn[l[1]]) {
-                if a[0] * b[0] + a[1] * b[1] + a[2] * b[2] < -0.98 {
-                    n += 1;
-                }
-            }
         }
-    }
-    n
+    }).collect()
+}
+
+/// `foldedEdgeCount(pos)`: рёбра, где два треугольника смотрят навстречу.
+pub fn folded_edge_count(pos: &[f32]) -> usize {
+    facts(pos).folded
 }
 
 /// `flipFolds(pos)`: загиб — треугольник лёг на соседа в той же плоскости
@@ -361,15 +318,7 @@ pub fn flip_folds(pos: &[f32]) -> Option<Vec<f32>> {
         let n_t = cur.len() / 9;
         let (tt, pv) = vert_ids(&cur);
         let p = &pv;
-        let mut half: FxMap<u64, usize> = FxMap::default();
-        half.reserve(n_t * 3);
-        let mut valence = vec![0u32; p.len()];
-        for t in 0..n_t {
-            for e in 0..3 {
-                half.insert(hk(tt[t][e], tt[t][(e + 1) % 3]), t);
-                valence[tt[t][e]] += 1;
-            }
-        }
+        let half = crate::cracks::Half::new(n_t * 3, p.len(), |c| tt[c / 3][c % 3]);
         let cr = |a: V3, b: V3, c: V3| -> V3 {
             let u = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
             let v = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
@@ -408,7 +357,7 @@ pub fn flip_folds(pos: &[f32]) -> Option<Vec<f32>> {
             let Some(nt) = unit(t) else { continue };
             for e in 0..3 {
                 let (a, b) = (tt[t][e], tt[t][(e + 1) % 3]);
-                let Some(&u) = half.get(&hk(b, a)) else { continue };
+                let Some(u) = half.get(b, a) else { continue };
                 if u == t || used[u] {
                     continue;
                 }
@@ -422,13 +371,13 @@ pub fn flip_folds(pos: &[f32]) -> Option<Vec<f32>> {
                     continue;
                 }
                 let big = if dt(raw(t), raw(t)) >= dt(raw(u), raw(u)) { nt } else { nu };
-                if half.contains_key(&hk(r1, r2)) || half.contains_key(&hk(r2, r1)) {
+                if half.get(r1, r2).is_some() || half.get(r2, r1).is_some() {
                     // шатёр: третий треугольник вершины a — с ребром r1→r2,
                     // у b — с ребром r2→r1
                     let mut done = false;
-                    for (v, w_edge, tri) in [(a, hk(r1, r2), [r1, r2, b]), (b, hk(r2, r1), [a, r2, r1])] {
-                        let Some(&w) = half.get(&w_edge) else { continue };
-                        if valence[v] != 3 || w == t || w == u || used[w] || !tt[w].contains(&v) {
+                    for (v, w_edge, tri) in [(a, (r1, r2), [r1, r2, b]), (b, (r2, r1), [a, r2, r1])] {
+                        let Some(w) = half.get(w_edge.0, w_edge.1) else { continue };
+                        if half.from(v).len() != 3 || w == t || w == u || used[w] || !tt[w].contains(&v) {
                             continue;
                         }
                         let nn = cr(p[tri[0]], p[tri[1]], p[tri[2]]);
@@ -582,14 +531,62 @@ pub const FOLD_COS: f64 = 0.9986295347545738;
 /// грани в одной плоскости навстречу — даёт 0…2.3°.
 /// (загибы, клинья)
 pub fn fold_kinds(pos: &[f32]) -> (usize, usize) {
-    fold_scan(pos, None)
+    let f = facts(pos);
+    (f.folds, f.folded - f.folds)
+}
+
+/// Счёт дефектов сетки
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Facts {
+    pub open: usize,
+    pub over: usize,
+    pub turned: usize,
+    pub folds: usize,
+    /// загибы вместе с клиньями — foldedEdgeCount
+    pub folded: usize,
+}
+
+/// Все счётчики за один проход, с памятью на последние сетки: лестница
+/// лечилок спрашивает у одной сетки открытые рёбра, немногообразные, загибы
+/// и вывернутые по очереди, и каждый раз рёбра раскладывались заново — на
+/// зеркале FINAL это была половина времени команды
+pub(crate) fn facts(pos: &[f32]) -> Facts {
+    const KEEP: usize = 4;
+    thread_local! {
+        static LAST: std::cell::RefCell<Vec<(Vec<f32>, Facts)>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let count = || {
+        let (cid, nv) = crate::cracks::corner_ids(pos);
+        fold_scan(pos, &cid, nv, None)
+    };
+    // мелкие (окно загибов) дёшевы и вытесняли бы большие
+    if pos.len() < 9000 {
+        return count();
+    }
+    LAST.with(|l| {
+        let mut l = l.borrow_mut();
+        let same = |a: &[f32]| a.len() == pos.len() && a.iter().zip(pos).all(|(x, y)| x.to_bits() == y.to_bits());
+        if let Some(i) = l.iter().position(|e| same(&e.0)) {
+            l[..=i].rotate_right(1);
+            return l[0].1;
+        }
+        let f = count();
+        // место самой старой — под новую, без выделения памяти
+        let mut e = if l.len() < KEEP { (Vec::new(), f) } else { l.pop().unwrap() };
+        e.0.clear();
+        e.0.extend_from_slice(pos);
+        e.1 = f;
+        l.insert(0, e);
+        f
+    })
 }
 
 /// `foldTris(pos)`: треугольники, входящие хоть в одну пару загиба (те же
 /// правила, что у `fold_kinds`). Нужна свече `flip_fold_needles`
 pub fn fold_tris(pos: &[f32]) -> Vec<bool> {
+    let (cid, nv) = crate::cracks::corner_ids(pos);
     let mut m = vec![false; pos.len() / 9];
-    fold_scan(pos, Some(&mut m));
+    fold_scan(pos, &cid, nv, Some(&mut m));
     m
 }
 
@@ -601,82 +598,47 @@ pub fn fold_tris(pos: &[f32]) -> Vec<bool> {
 /// попытки (final --seed 35 --first 7). `None` — загибов нет.
 /// Бит в бит с foldWindow (web/geom.js)
 pub fn fold_window(pos: &[f32], rings: usize) -> Option<(Vec<f32>, Vec<f32>)> {
-    let only = fold_tris(pos);
-    if !only.iter().any(|&x| x) {
+    let nt = pos.len() / 9;
+    let (corner, nv) = crate::cracks::corner_ids(pos);
+    let mut only = vec![false; nt];
+    if fold_scan(pos, &corner, nv, Some(&mut only)).folds == 0 {
         return None;
     }
-    let nt = pos.len() / 9;
-    let mut ids: FxMap<(i64, i64, i64), u32> = FxMap::default();
-    let mut corner: Vec<u32> = Vec::with_capacity(nt * 3);
-    for c in 0..nt * 3 {
-        let o = c * 3;
-        let n = ids.len() as u32;
-        corner.push(*ids.entry(key_of(pos[o] as f64, pos[o + 1] as f64, pos[o + 2] as f64)).or_insert(n));
-    }
-    let nv = ids.len();
-    let mut vt: Vec<Vec<u32>> = vec![Vec::new(); nv];
-    for t in 0..nt {
-        for j in 0..3 {
-            vt[corner[t * 3 + j] as usize].push(t as u32);
-        }
-    }
-    let mut inset = vec![false; nv];
-    let mut front: Vec<u32> = Vec::new();
+    // кольцо вершины; u32::MAX — вне окна
+    let mut ring = vec![u32::MAX; nv];
     for t in 0..nt {
         if only[t] {
             for j in 0..3 {
-                let v = corner[t * 3 + j];
-                if !inset[v as usize] {
-                    inset[v as usize] = true;
-                    front.push(v);
-                }
+                ring[corner[t * 3 + j] as usize] = 0;
             }
         }
     }
-    for _ in 0..rings {
-        let mut next: Vec<u32> = Vec::new();
-        for &v in &front {
-            for &t in &vt[v as usize] {
-                for j in 0..3 {
-                    let c = corner[t as usize * 3 + j];
-                    if !inset[c as usize] {
-                        inset[c as usize] = true;
-                        next.push(c);
+    for r in 0..rings as u32 {
+        for c in corner.chunks_exact(3) {
+            if c.iter().any(|&v| ring[v as usize] <= r) {
+                for &v in c {
+                    if ring[v as usize] == u32::MAX {
+                        ring[v as usize] = r + 1;
                     }
                 }
             }
         }
-        front = next;
     }
     let (mut sub, mut rest) = (Vec::new(), Vec::new());
     for t in 0..nt {
-        let w = (0..3).any(|j| inset[corner[t * 3 + j] as usize]);
+        let w = (0..3).any(|j| ring[corner[t * 3 + j] as usize] != u32::MAX);
         (if w { &mut sub } else { &mut rest }).extend_from_slice(&pos[t * 9..t * 9 + 9]);
     }
     Some((sub, rest))
 }
 
-fn fold_scan(pos: &[f32], mut mark: Option<&mut Vec<bool>>) -> (usize, usize) {
-    let (cid, _) = crate::cracks::corner_ids(pos);
-    let mut edges: FxMap<u64, Pair> = FxMap::default();
-    edges.reserve(pos.len() / 6);
-    let mut nn: Vec<Option<V3>> = Vec::with_capacity(pos.len() / 9);
-    for t in 0..pos.len() / 9 {
-        let o = t * 9;
-        let f = |i: usize| pos[o + i] as f64;
-        let u = [f(3) - f(0), f(4) - f(1), f(5) - f(2)];
-        let v = [f(6) - f(0), f(7) - f(1), f(8) - f(2)];
-        let n = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
-        let l2 = n[0] * n[0] + n[1] * n[1] + n[2] * n[2];
-        nn.push(if l2 > 1e-18 {
-            let l = l2.sqrt();
-            let s = 1.0 / if l == 0.0 { 1.0 } else { l };
-            Some([n[0] * s, n[1] * s, n[2] * s])
-        } else {
-            None
-        });
-        edge_push(&mut edges, &cid, t);
-    }
+fn fold_scan(pos: &[f32], cid: &[u32], nv: usize, mut mark: Option<&mut Vec<bool>>) -> Facts {
+    let nn = unit_normals(pos);
+    let dg: Vec<bool> = (0..pos.len() / 9).map(|t| crate::cracks::degenerate(pos, t * 9)).collect();
+    let up = |c: u32| {
+        let c = c as usize;
+        cid[c] < cid[if c % 3 == 2 { c - 2 } else { c + 1 }]
+    };
     // наибольшее расстояние вершин треугольника t до плоскости треугольника s
     let off = |t: usize, s: usize, ns: V3| -> f64 {
         let (a, b) = (t * 9, s * 9);
@@ -692,27 +654,29 @@ fn fold_scan(pos: &[f32], mut mark: Option<&mut Vec<bool>>) -> (usize, usize) {
         }
         m
     };
-    let (mut folds, mut wedges) = (0, 0);
-    for e in edges.values() {
-        if e.2 == 2 {
-            let l = [e.0 as usize, e.1 as usize];
+    let mut r = Facts::default();
+    crate::cracks::each_edge(cid, nv, |e| {
+        r.open += (e.iter().filter(|x| !dg[x.1 as usize / 3]).count() == 1) as usize;
+        r.over += (e.len() > 2) as usize;
+        if e.len() == 2 {
+            r.turned += (up(e[0].1) == up(e[1].1)) as usize;
+            let l = [e[0].1 as usize / 3, e[1].1 as usize / 3];
             if let (Some(a), Some(b)) = (nn[l[0]], nn[l[1]]) {
                 let d = a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
                 if d < -0.98 {
+                    r.folded += 1;
                     if d < -FOLD_COS && off(l[0], l[1], b) < 0.01 && off(l[1], l[0], a) < 0.01 {
-                        folds += 1;
+                        r.folds += 1;
                         if let Some(m) = mark.as_deref_mut() {
                             m[l[0]] = true;
                             m[l[1]] = true;
                         }
-                    } else {
-                        wedges += 1;
                     }
                 }
             }
         }
-    }
-    (folds, wedges)
+    });
+    r
 }
 
 /// `dropNeedleFins(pos)`: «плавник» — две иглы (высота над длинной стороной
@@ -789,13 +753,7 @@ pub fn repair_fold_pairs(pos: &[f32], max_passes: usize) -> Result<Vec<f32>, Nee
         // номера вершин и полурёбра — числа (на зеркале FINAL вдвое быстрее)
         let (tt, pv) = vert_ids(&cur);
         let p = &pv;
-        let mut half: FxMap<u64, usize> = FxMap::default();
-        half.reserve(n_t * 3);
-        for t in 0..n_t {
-            for e in 0..3 {
-                half.insert(hk(tt[t][e], tt[t][(e + 1) % 3]), t);
-            }
-        }
+        let half = crate::cracks::Half::new(n_t * 3, p.len(), |c| tt[c / 3][c % 3]);
         let nrm = |t: usize| -> V3 {
             let (a, b, c) = (p[tt[t][0]], p[tt[t][1]], p[tt[t][2]]);
             let u = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
@@ -831,7 +789,7 @@ pub fn repair_fold_pairs(pos: &[f32], max_passes: usize) -> Result<Vec<f32>, Nee
             let mut e = 0;
             while e < 3 && !used[t] {
                 let (a, b) = (tt[t][e], tt[t][(e + 1) % 3]);
-                let Some(&u) = half.get(&hk(b, a)) else {
+                let Some(u) = half.get(b, a) else {
                     e += 1;
                     continue;
                 };
@@ -875,7 +833,7 @@ pub fn repair_fold_pairs(pos: &[f32], max_passes: usize) -> Result<Vec<f32>, Nee
                     if !on_seg(p[r], p[x], p[y]) {
                         continue;
                     }
-                    let Some(&w) = half.get(&hk(y, x)) else { break };
+                    let Some(w) = half.get(y, x) else { break };
                     if w == u || used[w] {
                         break;
                     }

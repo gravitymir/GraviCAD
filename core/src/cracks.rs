@@ -34,26 +34,156 @@ fn fl(x: f64) -> i64 {
 
 // площадь 0 по Math.hypot — не грань (как в openEdgeCount и extractEdges)
 #[inline]
-fn degenerate(pos: &[f32], o: usize) -> bool {
+pub(crate) fn degenerate(pos: &[f32], o: usize) -> bool {
     let p = |i: usize| pos[o + i] as f64;
     let (ux, uy, uz) = (p(3) - p(0), p(4) - p(1), p(5) - p(2));
     let (vx, vy, vz) = (p(6) - p(0), p(7) - p(1), p(8) - p(2));
-    js_hypot3(uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx) < 1e-6
+    let n = [uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx];
+    // длина не меньше любой из составляющих — точный счёт только у щепок
+    !n.iter().any(|x| x.abs() > 2e-6) && js_hypot3(n[0], n[1], n[2]) < 1e-6
 }
 
 /// Номер вершины у каждого угла (по ключу 0.001), число вершин. Номера — в
 /// порядке первой встречи; дальше рёбра — одно число `ek2`, а не пара ключей
 /// из шести i64 в хеш-карте
 pub(crate) fn corner_ids(pos: &[f32]) -> (Vec<u32>, usize) {
+    // своя таблица вместо HashMap: подсчёты рёбер и загибов зовут это сотни
+    // раз за команду
     let nc = pos.len() / 9 * 3;
-    let mut id: FxMap<K, u32> = FxMap::default();
-    id.reserve(nc / 5);
-    let mut cid = Vec::with_capacity(nc);
+    let mut bits = (nc / 2).max(16).next_power_of_two().trailing_zeros();
+    let mut tab = vec![u32::MAX; 1 << bits];
+    let mut keys: Vec<K> = Vec::with_capacity(nc / 5);
+    let slot = |k: &K, bits: u32| {
+        let h = (k.0 as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            .wrapping_add((k.1 as u64).wrapping_mul(0xc2b2_ae3d_27d4_eb4f))
+            .wrapping_add((k.2 as u64).wrapping_mul(0x1656_67b1_9e37_79f9));
+        ((h ^ h >> 29).wrapping_mul(0xbf58_476d_1ce4_e5b9) >> (64 - bits)) as usize
+    };
+    let mut cid: Vec<u32> = Vec::with_capacity(nc);
     for c in 0..nc {
-        let nx = id.len() as u32;
-        cid.push(*id.entry(key_at(pos, c * 3)).or_insert(nx));
+        let k = key_at(pos, c * 3);
+        // чаще всего вершина уже была у соседней грани
+        if let Some(&n) = cid[c.saturating_sub(5)..].iter().rev().find(|&&n| keys[n as usize] == k) {
+            cid.push(n);
+            continue;
+        }
+        let mut i = slot(&k, bits);
+        let id = loop {
+            let t = tab[i];
+            if t == u32::MAX {
+                let n = keys.len() as u32;
+                tab[i] = n;
+                keys.push(k);
+                break n;
+            }
+            if keys[t as usize] == k {
+                break t;
+            }
+            i = (i + 1) & (tab.len() - 1);
+        };
+        cid.push(id);
+        if keys.len() * 2 > tab.len() {
+            bits += 1;
+            tab = vec![u32::MAX; 1 << bits];
+            for (n, k) in keys.iter().enumerate() {
+                let mut i = slot(k, bits);
+                while tab[i] != u32::MAX {
+                    i = (i + 1) & (tab.len() - 1);
+                }
+                tab[i] = n as u32;
+            }
+        }
     }
-    (cid, id.len())
+    (cid, keys.len())
+}
+
+/// Полурёбра a→b по начальной вершине: то же, что карта «полуребро → его
+/// последний треугольник», без хеша
+pub(crate) struct Half {
+    off: Vec<u32>,
+    to: Vec<(u32, u32)>,
+}
+impl Half {
+    /// `v(c)` — вершина угла `c`, `nc` — число углов
+    pub(crate) fn new(nc: usize, nv: usize, v: impl Fn(usize) -> usize) -> Half {
+        let mut off = vec![0u32; nv + 1];
+        for c in 0..nc {
+            off[v(c)] += 1;
+        }
+        let mut sum = 0;
+        for x in off.iter_mut() {
+            sum += *x;
+            *x = sum;
+        }
+        let mut to = vec![(0, 0); nc];
+        for c in (0..nc).rev() {
+            let i = &mut off[v(c)];
+            *i -= 1;
+            to[*i as usize] = (v(if c % 3 == 2 { c - 2 } else { c + 1 }) as u32, (c / 3) as u32);
+        }
+        Half { off, to }
+    }
+    /// полурёбра из вершины: (конец, треугольник) по возрастанию треугольника
+    #[inline]
+    pub(crate) fn from(&self, a: usize) -> &[(u32, u32)] {
+        &self.to[self.off[a] as usize..self.off[a + 1] as usize]
+    }
+    #[inline]
+    pub(crate) fn get(&self, a: usize, b: usize) -> Option<usize> {
+        self.from(a).iter().rev().find(|x| x.0 as usize == b).map(|x| x.1 as usize)
+    }
+}
+
+/// Обойти рёбра: `f` получает стороны одного ребра — (вершина с большим
+/// номером, номер стороны `t * 3 + e`), по возрастанию сторон. Стороны
+/// раскладываются по меньшей вершине, без хеш-карты: у вершины их единицы
+pub(crate) fn each_edge(cid: &[u32], nv: usize, mut f: impl FnMut(&[(u32, u32)])) {
+    let next = |c: usize| if c % 3 == 2 { c - 2 } else { c + 1 };
+    let mut at = vec![0u32; nv + 1];
+    for c in 0..cid.len() {
+        let (a, b) = (cid[c], cid[next(c)]);
+        if a != b {
+            at[a.min(b) as usize] += 1;
+        }
+    }
+    let mut sum = 0;
+    for x in at.iter_mut() {
+        sum += *x;
+        *x = sum;
+    }
+    let mut el = vec![(0u32, 0u32); sum as usize];
+    // с конца: at[v] становится началом, стороны — по возрастанию
+    for c in (0..cid.len()).rev() {
+        let (a, b) = (cid[c], cid[next(c)]);
+        if a != b {
+            let i = &mut at[a.min(b) as usize];
+            *i -= 1;
+            el[*i as usize] = (a.max(b), c as u32);
+        }
+    }
+    for v in 0..nv {
+        let l = &mut el[at[v] as usize..at[v + 1] as usize];
+        if l.len() > 24 {
+            l.sort_unstable();
+        } else {
+            for i in 1..l.len() {
+                let mut j = i;
+                while j > 0 && l[j - 1].0 > l[j].0 {
+                    l.swap(j - 1, j);
+                    j -= 1;
+                }
+            }
+        }
+        let mut i = 0;
+        while i < l.len() {
+            let mut j = i + 1;
+            while j < l.len() && l[j].0 == l[i].0 {
+                j += 1;
+            }
+            f(&l[i..j]);
+            i = j;
+        }
+    }
 }
 #[inline]
 pub(crate) fn ek2(a: u32, b: u32) -> u64 {
@@ -94,73 +224,28 @@ fn kbytes(k: &K, out: &mut [u8; 64]) -> usize {
     n
 }
 
-/// Счёт рёбер: (на невырожденных треугольниках, на всех). Вершины —
-/// номерами по ключу, ребро — одно число, одна карта: прежде у каждого
-/// подсчёта была своя карта с ключом из шести i64 (на 200 тыс. треугольников
-/// — по 0.2 с, а зовут их после каждого шага чистки)
-pub(crate) fn edge_counts(pos: &[f32]) -> FxMap<u64, (u32, u32)> {
-    let n = pos.len() / 9;
-    let mut id: FxMap<K, u32> = FxMap::default();
-    id.reserve(n / 2);
-    let mut cnt: FxMap<u64, (u32, u32)> = FxMap::default();
-    cnt.reserve(n * 3 / 2);
-    for t in 0..n {
-        let o = t * 9;
-        let dg = degenerate(pos, o);
-        let k: [u32; 3] = std::array::from_fn(|j| {
-            let nx = id.len() as u32;
-            *id.entry(key_at(pos, o + j * 3)).or_insert(nx)
-        });
-        for e in 0..3 {
-            let (k1, k2) = (k[e], k[(e + 1) % 3]);
-            if k1 == k2 {
-                continue;
-            }
-            let ek = if k1 < k2 { (k1 as u64) << 32 | k2 as u64 } else { (k2 as u64) << 32 | k1 as u64 };
-            let c = cnt.entry(ek).or_insert((0, 0));
-            c.1 += 1;
-            if !dg {
-                c.0 += 1;
-            }
-        }
-    }
-    cnt
+/// (открытые рёбра — без вырожденных треугольников, немногообразные — по всем)
+pub fn edge_defects(pos: &[f32]) -> (usize, usize) {
+    let f = crate::afterbool::facts(pos);
+    (f.open, f.over)
 }
 
 /// `openEdgeCount()`.
 pub fn open_edge_count(pos: &[f32]) -> usize {
-    edge_counts(pos).values().filter(|c| c.0 == 1).count()
+    edge_defects(pos).0
 }
 
 /// `nonManifoldEdgeCount()`: рёбра на трёх и больше треугольниках
 /// (вырожденные треугольники здесь считаются, в отличие от открытых рёбер).
 pub fn non_manifold_edge_count(pos: &[f32]) -> usize {
-    edge_counts(pos).values().filter(|c| c.1 > 2).count()
+    edge_defects(pos).1
 }
 
 /// `turnedEdgeCount(pos)`: рёбра ровно на двух треугольниках, которые обходят
 /// его в одну сторону: один из них вывернут. Счёт граней такого не видит, а
 /// boolmesh тело не берёт, и запасной движок рвёт его
 pub fn turned_edge_count(pos: &[f32]) -> usize {
-    let mut id: FxMap<K, u32> = FxMap::default();
-    let mut cnt: FxMap<u64, (u32, i32)> = FxMap::default();
-    cnt.reserve(pos.len() / 6);
-    for o in (0..pos.len() / 9 * 9).step_by(9) {
-        let k: [u32; 3] = std::array::from_fn(|j| {
-            let nx = id.len() as u32;
-            *id.entry(key_at(pos, o + j * 3)).or_insert(nx)
-        });
-        for e in 0..3 {
-            let (a, b) = (k[e], k[(e + 1) % 3]);
-            if a == b {
-                continue;
-            }
-            let c = cnt.entry(ek2(a, b)).or_insert((0, 0));
-            c.0 += 1;
-            c.1 += if a < b { 1 } else { -1 };
-        }
-    }
-    cnt.values().filter(|c| c.0 == 2 && c.1 != 0).count()
+    crate::afterbool::facts(pos).turned
 }
 
 /// `weldOpenVertices(eps)`: (сетка или `None`, число сведённых вершин).
@@ -590,5 +675,93 @@ mod tests {
         assert_eq!(l.len(), 1);
         assert_eq!(l[0].len(), 3);
         assert_eq!(open_edge_count(&t[9..]), 3);
+    }
+}
+
+#[cfg(test)]
+mod edge_tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    /// псевдослучайная сетка на редкой решётке: много общих рёбер, рёбра на
+    /// трёх и больше гранях, вырожденные и встречные треугольники
+    fn soup(seed: u64, nt: usize, side: u64, step: f32) -> Vec<f32> {
+        let mut x = seed | 1;
+        (0..nt * 9).map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            ((x >> 20) % side) as f32 * step - side as f32 * step / 3.0
+        }).collect()
+    }
+
+    /// прежний счёт: рёбра в HashMap по ключам вершин
+    fn slow(pos: &[f32]) -> [usize; 5] {
+        let mut m: HashMap<(K, K), Vec<(usize, bool)>> = HashMap::new();
+        for t in 0..pos.len() / 9 {
+            let k = [0, 3, 6].map(|o| key_at(pos, t * 9 + o));
+            for e in 0..3 {
+                let (a, b) = (k[e], k[(e + 1) % 3]);
+                if a != b {
+                    m.entry((a.min(b), a.max(b))).or_default().push((t, a < b));
+                }
+            }
+        }
+        let nn = |t: usize| {
+            let p = [0, 3, 6].map(|o| at(pos, t * 9 + o));
+            let n = cross(sub(p[1], p[0]), sub(p[2], p[0]));
+            let l2 = n[0] * n[0] + n[1] * n[1] + n[2] * n[2];
+            let s = 1.0 / l2.sqrt();
+            if l2 > 1e-18 { Some([n[0] * s, n[1] * s, n[2] * s]) } else { None }
+        };
+        let mut r = [0; 5];
+        for l in m.values() {
+            r[0] += (l.iter().filter(|x| !degenerate(pos, x.0 * 9)).count() == 1) as usize;
+            r[1] += (l.len() > 2) as usize;
+            if l.len() == 2 {
+                r[2] += (l[0].1 == l[1].1) as usize;
+                if let (Some(a), Some(b)) = (nn(l[0].0), nn(l[1].0)) {
+                    let d = a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+                    r[3] += (d < -0.98) as usize;
+                }
+            }
+        }
+        r[4] = r[3];
+        r
+    }
+
+    #[test]
+    fn edge_counts_match_the_hash_map_ones() {
+        for (i, (nt, side, step)) in [(0, 3, 1.0), (1, 3, 1.0), (40, 3, 1.0), (300, 5, 0.0004), (2000, 6, 0.7), (6000, 14, 13.37), (3000, 60, 0.0305)].into_iter().enumerate() {
+            for seed in 1..6u64 {
+                let pos = soup(seed * 7919 + i as u64, nt, side, step);
+                let (folds, wedges) = crate::fold_kinds(&pos);
+                assert_eq!([open_edge_count(&pos), non_manifold_edge_count(&pos), turned_edge_count(&pos), crate::folded_edge_count(&pos), folds + wedges], slow(&pos), "{nt} {side} {step} {seed}");
+            }
+        }
+    }
+
+    #[test]
+    fn corners_are_numbered_by_first_meeting() {
+        let pos = soup(5, 4000, 40, 0.01);
+        let (cid, nv) = corner_ids(&pos);
+        let mut id: HashMap<K, u32> = HashMap::new();
+        for (c, &g) in cid.iter().enumerate() {
+            let n = id.len() as u32;
+            assert_eq!(*id.entry(key_at(&pos, c * 3)).or_insert(n), g);
+        }
+        assert_eq!(id.len(), nv);
+    }
+
+    #[test]
+    fn keys_round_like_js() {
+        let slow = |v: f64| (v * 1000.0 + 0.0).floor() + if v * 1000.0 - (v * 1000.0).floor() >= 0.5 { 1.0 } else { 0.0 };
+        for i in -4000..4000 {
+            let v = i as f64 * 0.000125;
+            for v in [v, f64::from_bits(v.to_bits() + 1), (v as f32 * 37.3) as f64, v * 1e15] {
+                assert_eq!(key_of(v, 0.0, -v).0, slow(v) as i64, "{v}");
+            }
+        }
+        assert_eq!(key_of(f64::NAN, f64::INFINITY, -0.0004), (0, i64::MAX, 0));
     }
 }

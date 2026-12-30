@@ -44,7 +44,7 @@ mod collinear;
 mod cracks;
 mod films;
 pub use films::has_film;
-pub use cracks::{non_manifold_edge_count, turned_edge_count, boundary_loops, close_sliver_holes, drop_flap_slivers, heal_all, heal_all_keep_coplanar, heal_cracks, open_edge_count, remove_inverted_shells, weld_open_vertices};
+pub use cracks::{non_manifold_edge_count, turned_edge_count, boundary_loops, close_sliver_holes, drop_flap_slivers, heal_all, heal_all_keep_coplanar, heal_cracks, open_edge_count, edge_defects, remove_inverted_shells, weld_open_vertices};
 pub use collinear::{collapse_collinear_vertices, collapse_fold_ridges, refan_sliver_strips, weld_fold_vertices, weld_vertices, Protect};
 mod coplanar;
 pub use coplanar::heal_coplanar_overlaps;
@@ -107,7 +107,17 @@ fn js_round(x: f64) -> f64 {
 /// -0 и 0 — один ключ, как у строки JS.
 #[inline]
 pub fn key_of(x: f64, y: f64, z: f64) -> (i64, i64, i64) {
-    let k = |v: f64| js_round(v * 1000.0) as i64;
+    // то же, что js_round(v * 1000) as i64, но без вызова floor: ключи берут
+    // у каждого угла сетки, а floor на x86-64 без SSE4.1 — вызов функции
+    let k = |v: f64| {
+        let v = v * 1000.0;
+        if !(v.abs() < 4e15) {
+            return js_round(v) as i64;
+        }
+        let i = v as i64;
+        let r = if i as f64 > v { i - 1 } else { i };
+        if v - r as f64 >= 0.5 { r + 1 } else { r }
+    };
     (k(x), k(y), k(z))
 }
 
@@ -296,17 +306,11 @@ pub fn cleanup_mesh(pos: &[f32]) -> Option<Vec<f32>> {
     // вершины — номерами по ключу (равны номера ⇔ равны ключи)
     type K = u32;
     let n_t = pos.len() / 9;
-    let (cid, _) = cracks::corner_ids(pos);
+    let (cid, nv) = cracks::corner_ids(pos);
     let mut drop = vec![false; n_t];
     // группа — один и тот же набор трёх ключей; внутри — по порядку
-    // треугольников. Группы — списки через «следующий в группе», а не Vec на
-    // группу: на 200 тыс. треугольников это 200 тыс. выделений памяти за вызов
-    let mut gid: FxMap<[K; 3], u32> = FxMap::default();
-    gid.reserve(n_t);
-    let mut head: Vec<u32> = Vec::new();
-    let mut tail: Vec<u32> = Vec::new();
-    let mut glen: Vec<u32> = Vec::new();
-    let mut next = vec![u32::MAX; n_t];
+    // треугольников. Тройки разложены по меньшей вершине, без хеш-карты
+    let mut off = vec![0u32; nv + 1];
     let mut tk: Vec<[K; 3]> = vec![[0; 3]; n_t];
     for t in 0..n_t {
         let o = t * 9;
@@ -320,21 +324,24 @@ pub fn cleanup_mesh(pos: &[f32]) -> Option<Vec<f32>> {
             continue;
         }
         tk[t] = k;
-        let mut sk = k;
-        sk.sort();
-        let ng = head.len() as u32;
-        let g = *gid.entry(sk).or_insert(ng) as usize;
-        if g == head.len() {
-            head.push(t as u32);
-            tail.push(t as u32);
-            glen.push(1);
-        } else {
-            next[tail[g] as usize] = t as u32;
-            tail[g] = t as u32;
-            glen[g] += 1;
+        off[k[0].min(k[1]).min(k[2]) as usize] += 1;
+    }
+    let mut sum = 0;
+    for x in off.iter_mut() {
+        sum += *x;
+        *x = sum;
+    }
+    // (средняя вершина, большая, треугольник)
+    let mut lst = vec![(0u32, 0u32, 0u32); sum as usize];
+    for t in (0..n_t).rev() {
+        if !drop[t] {
+            let mut k = tk[t];
+            k.sort();
+            let i = &mut off[k[0] as usize];
+            *i -= 1;
+            lst[*i as usize] = (k[1], k[2], t as u32);
         }
     }
-    std::mem::drop(gid);
     // b — та же тройка, что a, в обратном обходе?
     let opposite = |a: &[K; 3], b: &[K; 3]| {
         let r = [b[2], b[1], b[0]];
@@ -342,16 +349,22 @@ pub fn cleanup_mesh(pos: &[f32]) -> Option<Vec<f32>> {
     };
     // треугольник — ровно в одной группе, поэтому порядок групп не важен
     let mut a: Vec<usize> = Vec::new();
-    for g in 0..head.len() {
-        if glen[g] < 2 {
+    let mut end = 0;
+    while end < lst.len() {
+        let from = end;
+        let v = tk[lst[from].2 as usize].iter().copied().min().unwrap() as usize;
+        if from == off[v] as usize {
+            lst[from..off[v + 1] as usize].sort_unstable();
+        }
+        let g = lst[from];
+        while end < off[v + 1] as usize && (lst[end].0, lst[end].1) == (g.0, g.1) {
+            end += 1;
+        }
+        if end - from < 2 {
             continue;
         }
         a.clear();
-        let mut t = head[g];
-        while t != u32::MAX {
-            a.push(t as usize);
-            t = next[t as usize];
-        }
+        a.extend(lst[from..end].iter().map(|x| x.2 as usize));
         for i in 0..a.len() {
             if drop[a[i]] {
                 continue;

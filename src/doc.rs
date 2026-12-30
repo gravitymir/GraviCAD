@@ -1561,7 +1561,8 @@ fn fix_fold_pairs(m: &mut Vec<f32>) {
 
 /// открытые и немногообразные рёбра
 fn tears(m: &[f32]) -> usize {
-    zc_core::open_edge_count(m) + zc_core::non_manifold_edge_count(m)
+    let (open, over) = zc_core::edge_defects(m);
+    open + over
 }
 
 /// Хвост лечилок после переноса, зеркала и массива: из нескольких путей

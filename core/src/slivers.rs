@@ -49,25 +49,23 @@ fn hyp(a: V3) -> f64 {
 struct Keyed {
     key_at: Vec<u32>,
     p: Vec<V3>,
-    keys: Vec<K>,
+}
+impl Keyed {
+    fn key(&self, i: u32) -> K {
+        let p = self.p[i as usize];
+        key_of(p[0], p[1], p[2])
+    }
 }
 fn keyed(pos: &[f32]) -> Keyed {
-    let n = pos.len() / 3;
-    let mut id: FxMap<K, u32> = FxMap::default();
-    id.reserve(n / 4);
-    let (mut key_at, mut p, mut keys) = (Vec::with_capacity(n), Vec::new(), Vec::new());
-    for i in 0..n {
-        let (x, y, z) = (pos[i * 3] as f64, pos[i * 3 + 1] as f64, pos[i * 3 + 2] as f64);
-        let k = key_of(x, y, z);
-        let next = p.len() as u32;
-        let e = *id.entry(k).or_insert_with(|| {
-            p.push([x, y, z]);
-            keys.push(k);
-            next
-        });
-        key_at.push(e);
+    let (key_at, nv) = crate::cracks::corner_ids(pos);
+    let mut p: Vec<V3> = Vec::with_capacity(nv);
+    // номера — в порядке первого появления
+    for (i, &k) in key_at.iter().enumerate() {
+        if k as usize == p.len() {
+            p.push([pos[i * 3] as f64, pos[i * 3 + 1] as f64, pos[i * 3 + 2] as f64]);
+        }
     }
-    Keyed { key_at, p, keys }
+    Keyed { key_at, p }
 }
 fn emit(out: &mut Vec<f32>, p: V3) {
     out.push(p[0] as f32);
@@ -80,8 +78,8 @@ fn emit(out: &mut Vec<f32>, p: V3) {
 /// `openEdgeCount` + `nonManifoldEdgeCount`: открытые рёбра считаются без
 /// вырожденных треугольников, немногообразные — по всем
 pub(crate) fn bad_edges(pos: &[f32]) -> usize {
-    let c = crate::cracks::edge_counts(pos);
-    c.values().filter(|c| c.0 == 1).count() + c.values().filter(|c| c.1 > 2).count()
+    let (open, over) = crate::cracks::edge_defects(pos);
+    open + over
 }
 
 /// `meshVolumeOf`: знаковый объём, сумма в том же порядке
@@ -219,16 +217,13 @@ pub fn weld_tiny_edges_locked(pos: &[f32], max_len: f64, lock: Option<&Lock>) ->
         k
     }
     // звезда вершины: треугольники с ней (по возрастанию номера)
-    let mut star: Vec<Vec<u32>> = vec![Vec::new(); m.p.len()];
-    for t in 0..nt {
-        for j in 0..3 {
-            star[m.key_at[t * 3 + j] as usize].push(t as u32);
-        }
-    }
+    // — только когда нашлось что сваривать: обычно коротких рёбер нет
+    let star = std::cell::OnceCell::new();
+    let star = |k: u32| star.get_or_init(|| crate::cracks::Half::new(nt * 3, m.p.len(), |c| m.key_at[c] as usize)).from(k as usize);
     // изменение объёма (×6), если вершину k перенести в q
     let star_dv = |k: u32, q: V3| -> f64 {
         let mut dv = 0.0;
-        for &t in &star[k as usize] {
+        for &(_, t) in star(k) {
             let v = |j: usize| m.p[m.key_at[t as usize * 3 + j] as usize];
             let (p0, p1, p2) = (v(0), v(1), v(2));
             let r = |j: usize, p: V3| if m.key_at[t as usize * 3 + j] == k { q } else { p };
@@ -449,7 +444,7 @@ pub fn collapse_short_edges(pos: &[f32], max_len: f64, max_passes: usize, max_dv
                 if !ok_a && !ok_b {
                     continue;
                 }
-                let x_first = kstr(&m.keys[x as usize]) < kstr(&m.keys[y as usize]);
+                let x_first = kstr(&m.key(x)) < kstr(&m.key(y));
                 let (a, b, ok_a, ok_b, va, vb) = if x_first {
                     (x, y, ok_a, ok_b, va, vb)
                 } else {
