@@ -422,6 +422,26 @@ fn build_prism(lp: &[V3], n: V3, above: f64, below: f64) -> Vec<Tri> {
     out
 }
 
+/// capFan(cap, inner, e): торец веером от точки, лежащей на линии inner вдоль e;
+/// None, если какой-то треугольник веера вывернут
+fn cap_fan(cap: &[V3], inner: V3, e: V3) -> Option<Vec<Tri>> {
+    let flat = |p: V3| { let d = sub(p, inner); length(adds(d, e, -dot(d, e))) };
+    let s = (0..cap.len()).find(|&i| flat(cap[i]) < 1e-9)?;
+    let n = cap.len();
+    let mut out: Vec<Tri> = Vec::new();
+    let mut sign = 0.0f64;
+    for k in 1..n - 1 {
+        let t = [cap[s], cap[(s + k) % n], cap[(s + k + 1) % n]];
+        let a = dot(cross(sub(t[1], t[0]), sub(t[2], t[0])), e);
+        if a.abs() < 1e-9 || a * sign < 0.0 {
+            return None;
+        }
+        sign = a;
+        out.push(t);
+    }
+    Some(out)
+}
+
 /// bevelPrism(ed, size, segs): тело выреза (или добавки) вдоль ребра
 pub fn prism(ed: &mut Ed, size: f64, segs: usize) -> Result<Vec<Tri>, String> {
     let ma = ext(ed, size, true);
@@ -435,6 +455,7 @@ pub fn prism(ed: &mut Ed, size: f64, segs: usize) -> Result<Vec<Tri>, String> {
         nw[1] += (a[2] - b[2]) * (a[0] + b[0]);
         nw[2] += (a[0] - b[0]) * (a[1] + b[1]);
     }
+    let inner = *lp.last().unwrap();
     if dot(nw, ed.e) < 0.0 {
         lp.reverse();
     }
@@ -499,9 +520,14 @@ pub fn prism(ed: &mut Ed, size: f64, segs: usize) -> Result<Vec<Tri>, String> {
         bot.push(adds(q, e, t0));
         top.push(adds(q, e, t1));
     }
-    let mut out = ear_clip(&top);
+    // торец, срезанный двумя гранями, не плоский: веер от внутреннего угла,
+    // иначе диагональ поперёк излома оставляет тонкий рог
+    let mut out = Vec::new();
     let rb: Vec<V3> = bot.iter().rev().copied().collect();
-    out.extend(ear_clip(&rb));
+    for (cap, planes) in [(&top, &plb), (&rb, &pla)] {
+        let k = if ed.concave && planes.len() > 1 { cap_fan(cap, inner, e) } else { None };
+        out.extend(k.unwrap_or_else(|| ear_clip(cap)));
+    }
     for i in 0..lp.len() {
         let j = (i + 1) % lp.len();
         out.push([bot[i], bot[j], top[j]]);
@@ -668,7 +694,51 @@ pub fn fit_max(edges: &mut [Ed], pos: &[f32]) -> f64 {
     (max * 10.0 + 1e-6).floor() / 10.0
 }
 
+/// unturnCaps(pos, out, moved): треугольник, который сдвиг вершины вывернул,
+/// меняет диагональ с соседом напротив этой вершины: (a b m) + (b a r) →
+/// (a r m) + (r b m). Берётся, только если оба новых смотрят как сосед
+fn unturn(pos: &[f32], out: &mut [f32], moved: &[usize]) {
+    let nrm = |a: V3, b: V3, c: V3| cross(sub(b, a), sub(c, a));
+    let of = |m: &[f32], o: usize| nrm(at(m, o), at(m, o + 3), at(m, o + 6));
+    for &i in moved {
+        let o = i - i % 9;
+        let (n0, n1) = (of(pos, o), of(out, o));
+        if dot(n0, n0) < 1e-18 || dot(n0, n1) >= 0.0 {
+            continue;
+        }
+        let j = (i - o) / 3;
+        let (a, b, m) = (at(out, o + (j + 1) % 3 * 3), at(out, o + (j + 2) % 3 * 3), at(out, i));
+        'find: for u in (0..out.len()).step_by(9) {
+            if u == o {
+                continue;
+            }
+            for k in 0..3 {
+                if at(out, u + k * 3) != b || at(out, u + (k + 1) % 3 * 3) != a {
+                    continue;
+                }
+                let r = at(out, u + (k + 2) % 3 * 3);
+                let nu = of(out, u);
+                if dot(nrm(a, r, m), nu) > 0.0 && dot(nrm(r, b, m), nu) > 0.0 {
+                    for (t, tri) in [(o, [a, r, m]), (u, [r, b, m])] {
+                        for (c, p) in tri.iter().enumerate() {
+                            for x in 0..3 {
+                                out[t + c * 3 + x] = p[x] as f32;
+                            }
+                        }
+                    }
+                }
+                break 'find;
+            }
+        }
+    }
+}
+
 /// bevelFlushCaps: вершины косого торца вогнутой добавки — на саму плоскость
+///
+/// Сдвинутая вершина может перейти через диагональ соседней грани
+/// (`unturn`): треугольник выворачивается, а загиб по `fold_kinds` не виден —
+/// дальний угол большого соседа стоит от плоскости тонкого дальше 0.01 мм
+/// (stress --wide pyramid 7600000000000, фаска 1.05 на шейке)
 pub fn flush_caps(edges: &[Ed], size: f64, mesh: &[f32]) -> Option<Vec<f32>> {
     let pos = mesh.to_vec();
     let mut out = pos.clone();
@@ -749,6 +819,7 @@ pub fn flush_caps(edges: &[Ed], size: f64, mesh: &[f32]) -> Option<Vec<f32>> {
             out[i + 2] = b[2] as f32;
         }
     }
+    unturn(&pos, &mut out, &moved);
     let h0 = crate::face::mesh_health(&pos);
     let mut m = out;
     let step = |m: &mut Vec<f32>, f: fn(&[f32]) -> Option<Vec<f32>>| {

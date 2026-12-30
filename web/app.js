@@ -6400,6 +6400,11 @@ function bevelExt(ed, size, end){
 // доходила до края. После булевой дотягиваем вершины торца вдоль ребра на
 // саму плоскость: ступенька схлопывается, её полоски вырождаются и уходят
 // при чистке. Тело порвалось — оставляем как было
+//
+// Сдвинутая вершина может перейти через диагональ соседней грани
+// (unturnCaps): треугольник выворачивается, а загиб по foldKinds не виден —
+// дальний угол большого соседа стоит от плоскости тонкого дальше 0.01 мм
+// (stress --wide pyramid 7600000000000, фаска 1.05 на шейке)
 function bevelFlushCaps(edges, size){
   const pos = mesh.geometry.attributes.position.array.slice();
   const out = pos.slice();
@@ -6447,12 +6452,60 @@ function bevelFlushCaps(edges, size){
     for(const A of anchors){ const d = A.distanceTo(X); if(d < bd){ bd = d; best = A; } }
     if(best){ out[i] = best.x; out[i+1] = best.y; out[i+2] = best.z; }
   }
+  unturnCaps(pos, out, moved);
   const h0 = meshHealthOf(pos);
   setMeshFromArray(out);
   cleanupMesh(); healTJunctions(); cleanupMesh();
   const h1 = meshHealthOf(mesh.geometry.attributes.position.array);
   if(h1.open > h0.open || h1.nm > h0.nm){ setMeshFromArray(pos); return 0; }
   return moved.size;
+}
+// Треугольник, который сдвиг вершины вывернул, меняет диагональ с соседом
+// напротив этой вершины: (a b m) + (b a r) → (a r m) + (r b m). Берётся,
+// только если оба новых смотрят как сосед
+function unturnCaps(pos, out, moved){
+  const at = (m, i) => [m[i], m[i+1], m[i+2]];
+  const dot = (a, b) => a[0]*b[0] + a[1]*b[1] + a[2]*b[2];
+  const nrm = (a, b, c) => {
+    const u = [b[0]-a[0], b[1]-a[1], b[2]-a[2]], v = [c[0]-a[0], c[1]-a[1], c[2]-a[2]];
+    return [u[1]*v[2] - u[2]*v[1], u[2]*v[0] - u[0]*v[2], u[0]*v[1] - u[1]*v[0]];
+  };
+  const of = (m, o) => nrm(at(m, o), at(m, o+3), at(m, o+6));
+  const same = (i, p) => out[i] === p[0] && out[i+1] === p[1] && out[i+2] === p[2];
+  for(const i of moved){
+    const o = i - i%9, n0 = of(pos, o);
+    if(dot(n0, n0) < 1e-18 || dot(n0, of(out, o)) >= 0) continue;
+    const j = (i-o)/3, a = at(out, o + (j+1)%3*3), b = at(out, o + (j+2)%3*3), m = at(out, i);
+    find: for(let u=0;u<out.length;u+=9){
+      if(u === o) continue;
+      for(let k=0;k<3;k++){
+        if(!same(u + k*3, b) || !same(u + (k+1)%3*3, a)) continue;
+        const r = at(out, u + (k+2)%3*3), nu = of(out, u);
+        if(dot(nrm(a, r, m), nu) > 0 && dot(nrm(r, b, m), nu) > 0){
+          out.set([...a, ...r, ...m], o);
+          out.set([...r, ...b, ...m], u);
+        }
+        break find;
+      }
+    }
+  }
+}
+// Торец веером от точки на линии inner вдоль e; null, если какой-то
+// треугольник веера вывернут
+function capFan(cap, inner, e){
+  const d = new THREE.Vector3(), u = new THREE.Vector3(), v = new THREE.Vector3();
+  const s = cap.findIndex(p => { d.subVectors(p, inner); return d.addScaledVector(e, -d.dot(e)).length() < 1e-9; });
+  if(s < 0) return null;
+  const n = cap.length, out = [];
+  let sign = 0;
+  for(let k=1;k<n-1;k++){
+    const t = [cap[s], cap[(s+k)%n], cap[(s+k+1)%n]];
+    const a = u.subVectors(t[1], t[0]).cross(v.subVectors(t[2], t[0])).dot(e);
+    if(Math.abs(a) < 1e-9 || a*sign < 0) return null;
+    sign = a;
+    out.push(t);
+  }
+  return out;
 }
 function bevelPrism(ed, size, segs){
   const mA = bevelExt(ed, size, 'A'), mB = bevelExt(ed, size, 'B');
@@ -6463,6 +6516,7 @@ function bevelPrism(ed, size, segs){
     const a = loop[i], b = loop[(i+1)%loop.length];
     nw.x += (a.y-b.y)*(a.z+b.z); nw.y += (a.z-b.z)*(a.x+b.x); nw.z += (a.x-b.x)*(a.y+b.y);
   }
+  const inner = loop[loop.length-1];
   if(nw.dot(ed.e) < 0) loop = loop.reverse();
   if(ed.L + mA + mB < 0.1) throw new Error('size is too big for a ball corner on this edge');
   const L = ed.L + mA + mB;
@@ -6505,8 +6559,10 @@ function bevelPrism(ed, size, segs){
     top.push(q.clone().addScaledVector(ed.e, t1));
   }
   const out = [];
-  for(const t of earClip(top)) out.push(t);
-  for(const t of earClip([...bot].reverse())) out.push(t);
+  // торец, срезанный двумя гранями, не плоский: веер от внутреннего угла,
+  // иначе диагональ поперёк излома оставляет тонкий рог
+  for(const [cap, planes] of [[top, plB], [[...bot].reverse(), plA]])
+    for(const t of (ed.concave && planes.length > 1 && capFan(cap, inner, ed.e)) || earClip(cap)) out.push(t);
   for(let i=0;i<loop.length;i++){
     const j = (i+1) % loop.length;
     out.push([bot[i], bot[j], top[j]]);
@@ -10824,13 +10880,13 @@ function commitExtrudeRun(){
                       buildPatchPrismRange(snap.pos, patchTris, n, {at: top}, {at: mid + applied})];
         }else stages = [buildPatchPrismRange(snap.pos, patchTris, n, 0, applied, wall)];
       }
-      let body = [];
+      const q = x => Math.round(x*1000)/1000;
+      const unite = stages => {
+      let arr = [], body = [];
       for(let i=0;i<snap.pos.length;i+=9)
         body.push([new THREE.Vector3(snap.pos[i],snap.pos[i+1],snap.pos[i+2]),
                    new THREE.Vector3(snap.pos[i+3],snap.pos[i+4],snap.pos[i+5]),
                    new THREE.Vector3(snap.pos[i+6],snap.pos[i+7],snap.pos[i+8])]);
-      const q = x => Math.round(x*1000)/1000;
-      let arr = [];
       for(const prism of stages){
         const res = bigMesh ? exactBool(body, prism, 'union', true) : csgUnion(body, prism, true);
         if(!res) throw new Error('exact union failed on a large mesh');
@@ -10846,9 +10902,28 @@ function commitExtrudeRun(){
         for(let i=0;i<f.length;i+=9)
           body.push([new THREE.Vector3(f[i],f[i+1],f[i+2]), new THREE.Vector3(f[i+3],f[i+4],f[i+5]), new THREE.Vector3(f[i+6],f[i+7],f[i+8])]);
       }
-      setMeshFromArray(new Float32Array(arr));
+      return new Float32Array(arr);
+      };
+      setMeshFromArray(unite(stages));
       healAfterBool();
       padded = true;
+      // призма легла на соседнюю стенку точь-в-точь и не срослась — между
+      // ними щель нулевой толщины, на которой спотыкается следующая булева
+      // (shelf --wide 69200006). Ещё раз: призма заходит в стенки и в саму
+      // грань на 0.01 мм (бит в бит с extrude_face в doc.rs)
+      const now = () => mesh.geometry.attributes.position.array;
+      const film = a => geomCoreCall('zc_has_film', a) > 0;
+      if(wall.size && geomRustOn() && film(now()) && !film(snap.pos)){
+        const old = now().slice(), engine = lastBoolPath;
+        let whole = false;
+        try{
+          setMeshFromArray(unite([buildPatchPrismRange(snap.pos, patchTris, n, -0.01, applied, wall)]));
+          healAfterBool();
+          whole = openEdgeCount() + nonManifoldEdgeCount() === 0 && foldKinds(now())[0] === 0
+            && !film(now()) && sameVolume(meshVolumeOf(old), meshVolumeOf(now()));
+        }catch(e){}
+        if(!whole){ setMeshFromArray(old); lastBoolPath = engine; }
+      }
     }catch(err){
       console.warn('union не удался — локальная сшивка', err);
       setMeshFromArray(before);
@@ -20325,7 +20400,10 @@ const ZC_COMMANDS = {
         n.normalize();
         clip = [new THREE.Plane(n.clone().negate(), n.dot(P))];
       }
-      const clipMats = [mat, backMat, edgeLines && edgeLines.material].filter(Boolean);
+      // краска и детали своего цвета — отдельные сетки со своим материалом:
+      // без них покрашенное тело стояло в разрезе целиком
+      const clipMats = [mat, backMat, edgeLines && edgeLines.material, paintObj && paintObj.material].filter(Boolean);
+      if(sideGroup) sideGroup.traverse(o => { if(o.material && !clipMats.includes(o.material)) clipMats.push(o.material); });
       // снимок своего размера: вкладка может быть узкой или фоновой (цикл стоит)
       const W = Math.max(200, Math.min(2000, Math.round(+a.width || 1000)));
       const H = Math.max(200, Math.min(2000, Math.round(+a.height || 700)));

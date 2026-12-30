@@ -351,6 +351,33 @@ def polar_pattern_body_and_features():
 
 
 @case
+def an_erased_model_comes_back_by_an_edit():
+    # вырез глубже плиты стирает тело; прежнюю глубину раньше было не
+    # вернуть: «there is no model yet» (grid --wide 70400018, на dell)
+    call('new_shape', {'shape': 'cube', 'size': 20})
+    d = call('extrude_face', {'point': [10, 10, 20], 'normal': [0, 0, 1], 'distance': -5})
+    v = d['volume_mm3']
+    d = call('edit_step', {'index': 1, 'args': {'distance': -25}})
+    d = call('edit_step', {'index': 1, 'args': {'distance': -5}})
+    near(d['volume_mm3'], v, 1e-6, 'the edit back')
+
+
+@case
+def a_section_cuts_painted_bodies():
+    # краска — отдельная сетка: разрез её не резал, покрашенное тело стояло
+    # целиком. Тело всё на отрезанной стороне — снимок от краски не зависит
+    call('new_shape', {'shape': 'cube', 'size': 40})
+    def shot(y):
+        return call('screenshot', {'yaw': -60, 'pitch': 20, 'target': [20, 20, 20], 'distance': 150, 'width': 300, 'height': 200,
+                                   'section': {'point': [0, y, 0], 'normal': [0, -1, 0]}})['data']
+    shot(100)  # первый снимок после смены вида: подписи осей ещё прежнего размера
+    empty, half = shot(100), shot(20)
+    call('paint_face', {'point': [20, 0, 20], 'normal': [0, -1, 0], 'filament': 2, 'body': True})
+    assert shot(20) != half, 'the paint must be visible in the cut'
+    assert shot(100) == empty, 'the painted body must be cut away'
+
+
+@case
 def view_section_and_save_formats():
     # set_view — виды ViewCube для агента; screenshot с разрезом только на
     # снимке; save_file — проект .zcad и все форматы экспорта в exports/

@@ -1192,6 +1192,33 @@ CHAINS = [
     [('import_3mf', {'path': 'tests/fixtures/bench_shelf.3mf'}),
      ('delete_step', {'index': 5}),
      ('pattern_body', {'axis_point': [62.1276, 159.2988, 0.0], 'axis': [0, 0, 1], 'count': 3, 'angle': 360})],
+    # призма выдавливания у наклонной стенки: щель, второй заход; --wide shelf 69200006
+    [('import_3mf', {'path': 'tests/fixtures/bench_shelf.3mf'}),
+     ('add_hole', {'point': [105.6037, 222.0025, 2.5037], 'normal': [-0.7071, 0.0, 0.7071], 'diameter': 3.4, 'depth': 3.3}),
+     ('cut_through', {'point': [67.125, 67.9468, 2.0], 'normal': [-0.0, 0.0, 1.0]}),
+     ('extrude_face', {'point': [49.6962, 245.0, 52.6455], 'normal': [0.0, -1.0, 0.0], 'distance': 1.11}),
+     ('bevel_edges', {'points': [[0.0, 36.0, 19.0]], 'size': 0.41, 'segments': 1}),
+     ('transform_body', {'move': [0.61, -4.38, 2.35], 'copies': 1})],
+    # копия массива гранью к своей грани: далёкие сдвиги; --wide gear 69400016
+    [('new_shape', {'shape': 'gear'}),
+     ('extrude_face', {'point': [-35.5402, 11.2718, 11.0], 'normal': [0.0, 0.0, 1.0], 'distance': 5.69}),
+     ('transform_body', {'rotate': {'axis': [1, 0, 0], 'angle': 30}}),
+     ('lay_flat', {'point': [18.3974, 5.9517, 2.1442], 'normal': [-0.0001, 0.5006, -0.8657]}),
+     ('loft_profiles', {'profile_a': [[-27.4687, 63.864, 7.0866], [-27.4687, 63.8617, 4.0984], [-30.1765, 62.598, 4.0994], [-30.1765, 62.6003, 7.0876]], 'profile_b': [[-29.8024, 70.5731, 7.8036], [-29.8024, 70.5697, 3.3709], [-33.8192, 68.6951, 3.3724], [-33.8192, 68.6985, 7.8051]], 'operation': 'cut'}),
+     ('pattern_body', {'axis_point': [53.5416, 25.2762, 16.7374], 'axis': [0, 1, 0], 'count': 2, 'angle': 360})],
+    # вырез глубже тела и обратно: --wide grid 70400018
+    [('new_shape', {'shape': 'cube', 'size': 20}),
+     ('extrude_face', {'point': [10, 10, 20], 'normal': [0, 0, 1], 'distance': -5}),
+     ('edit_step', {'index': 1, 'args': {'distance': -25}}),
+     ('edit_step', {'index': 1, 'args': {'distance': -5}})],
+    # добавка в короткой шейке: торец веером, вывернутая диагональ; --wide pyramid 76000000
+    [('new_shape', {'shape': 'pyramid', 'size': 40}),
+     ('mirror_body', {'plane_point': [21.5794, 19.7255, 36.8411], 'plane_normal': [0, 0, 1], 'mode': 'join'}),
+     ('bevel_edges', {'edges': 'along_x', 'size': 0.98, 'segments': 1}),
+     ('pattern_body', {'axis_point': [35.7309, 36.6106, 65.1435], 'axis': [0, 0, 1], 'count': 3, 'angle': 90}),
+     ('transform_body', {'move': [1.23, -1.63, -1.91], 'copies': 1}),
+     ('edit_step', {'index': 2, 'args': {'size': 1.05}}),
+     ('edit_step', {'index': 2, 'args': {'size': 1.05, 'segments': 5}})],
 ]
 
 fails = 0

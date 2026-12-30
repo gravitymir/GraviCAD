@@ -34,7 +34,7 @@ pub mod jsmath;
 pub mod jspow;
 pub use boolean::{mesh_boolean, NeedJs, Op};
 mod manifold_bool;
-pub use manifold_bool::{bool_auto, bool_engine, boolmesh_or_exact, join_copies, joined_ray_misses, union_ray_misses, unite_shells, JOIN_RAY_MISSES, JOIN_ATTEMPTS, last_bool_engine, manifold_boolean, note_boolmesh, set_bool_engine};
+pub use manifold_bool::{align_mesh, bool_auto, bool_engine, boolmesh_or_exact, join_copies, joined_ray_misses, union_ray_misses, unite_shells, JOIN_RAY_MISSES, JOIN_ATTEMPTS, last_bool_engine, manifold_boolean, note_boolmesh, set_bool_engine};
 mod chord;
 pub use chord::js_hypot2;
 mod earcut;

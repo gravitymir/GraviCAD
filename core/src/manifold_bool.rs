@@ -74,6 +74,143 @@ fn fix_orientation(idx: &mut [usize]) {
     }
 }
 
+/// Участки, вывернутые целиком: `fix_orientation` видит только одиночный
+/// треугольник, у которого неверны все три ребра. Замкнутая сетка (каждое
+/// ребро ровно у двух треугольников) обходится по соседям, и в каждой
+/// оболочке все треугольники смотрят согласно. Сторона: оболочка, которая не
+/// лежит внутри другой, — наружу; полость — как было у большей части площади.
+/// Без этого тело с вывернутыми стенками уходило в запасной движок, и
+/// вывернутое оставалось в результате (magnet: 165 и 251 ребро).
+/// Возвращает число повёрнутых треугольников; None — сетка не замкнута или
+/// не ориентируется, номера не тронуты.
+fn align_shells(pos: &[f64], idx: &mut [usize]) -> Option<usize> {
+    let n = idx.len() / 3;
+    // ребро → (треугольник, обходит ли от меньшей вершины к большей)
+    let mut on: FxMap<(usize, usize), [(usize, bool); 2]> = FxMap::default();
+    let mut cnt: FxMap<(usize, usize), u32> = FxMap::default();
+    for t in 0..n {
+        for e in 0..3 {
+            let (a, b) = (idx[t * 3 + e], idx[t * 3 + (e + 1) % 3]);
+            let k = (a.min(b), a.max(b));
+            let c = cnt.entry(k).or_insert(0);
+            if *c == 2 {
+                return None;
+            }
+            on.entry(k).or_insert([(usize::MAX, false); 2])[*c as usize] = (t, a < b);
+            *c += 1;
+        }
+    }
+    if cnt.values().any(|&c| c != 2) {
+        return None;
+    }
+    let p = |v: usize| [pos[v * 3], pos[v * 3 + 1], pos[v * 3 + 2]];
+    let mut turn: Vec<Option<bool>> = vec![None; n];
+    // оболочки: треугольники, габарит
+    let mut shells: Vec<(Vec<usize>, [f64; 3], [f64; 3])> = Vec::new();
+    for s in 0..n {
+        if turn[s].is_some() {
+            continue;
+        }
+        turn[s] = Some(false);
+        let (mut list, mut lo, mut hi) = (vec![s], [f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+        let mut i = 0;
+        while i < list.len() {
+            let t = list[i];
+            i += 1;
+            for e in 0..3 {
+                let (a, b) = (idx[t * 3 + e], idx[t * 3 + (e + 1) % 3]);
+                let q = p(a);
+                for k in 0..3 {
+                    lo[k] = lo[k].min(q[k]);
+                    hi[k] = hi[k].max(q[k]);
+                }
+                let two = on[&(a.min(b), a.max(b))];
+                let (u, dir) = if two[0].0 == t { two[1] } else { two[0] };
+                // оба обходят ребро в одну сторону — один из них вывернут
+                let want = turn[t].unwrap() ^ (dir == (a < b));
+                match turn[u] {
+                    None => {
+                        turn[u] = Some(want);
+                        list.push(u);
+                    }
+                    Some(w) if w != want => return None,
+                    _ => {}
+                }
+            }
+        }
+        shells.push((list, lo, hi));
+    }
+    let mut flips = 0;
+    for (k, (list, lo, hi)) in shells.iter().enumerate() {
+        // согласная оболочка остаётся как есть, даже если это полость
+        if list.iter().all(|&t| turn[t] == Some(false)) {
+            continue;
+        }
+        let (mut vol, mut kept, mut turned) = (0.0, 0.0, 0.0);
+        for &t in list {
+            let (a, b, c) = (p(idx[t * 3]), p(idx[t * 3 + 1]), p(idx[t * 3 + 2]));
+            // от угла габарита: далеко от нуля объём терял бы знаки
+            let d = |q: [f64; 3]| [q[0] - lo[0], q[1] - lo[1], q[2] - lo[2]];
+            let (a, b, c) = (d(a), d(b), d(c));
+            let v = a[0] * (b[1] * c[2] - b[2] * c[1]) - a[1] * (b[0] * c[2] - b[2] * c[0]) + a[2] * (b[0] * c[1] - b[1] * c[0]);
+            let (u, w) = ([b[0] - a[0], b[1] - a[1], b[2] - a[2]], [c[0] - a[0], c[1] - a[1], c[2] - a[2]]);
+            let x = [u[1] * w[2] - u[2] * w[1], u[2] * w[0] - u[0] * w[2], u[0] * w[1] - u[1] * w[0]];
+            let area = (x[0] * x[0] + x[1] * x[1] + x[2] * x[2]).sqrt();
+            if turn[t] == Some(true) {
+                vol -= v;
+                turned += area;
+            } else {
+                vol += v;
+                kept += area;
+            }
+        }
+        let inside = shells.iter().enumerate().any(|(j, o)| j != k && (0..3).all(|i| o.1[i] < lo[i] && o.2[i] > hi[i]));
+        let other = if inside { turned > kept } else { vol < 0.0 };
+        for &t in list {
+            if (turn[t] == Some(true)) != other {
+                idx.swap(t * 3 + 1, t * 3 + 2);
+                flips += 1;
+            }
+        }
+    }
+    Some(flips)
+}
+
+/// `align_shells` для сетки: треугольники, вывернутые относительно соседей,
+/// повёрнуты; координаты и порядок треугольников те же. None — нечего
+/// поворачивать или сетка не замкнута.
+pub fn align_mesh(pos: &[f32]) -> Option<(Vec<f32>, usize)> {
+    let p64: Vec<f64> = pos.iter().map(|&x| x as f64).collect();
+    let mut ids: FxMap<K, usize> = FxMap::default();
+    let mut v = Vec::new();
+    // без вырожденных: у них нет стороны, и в обход они не идут
+    let (mut idx, mut from) = (Vec::new(), Vec::new());
+    for (t, c) in p64.chunks_exact(9).enumerate() {
+        let k = [0, 3, 6].map(|j| {
+            let n = v.len() / 3;
+            *ids.entry(key_of(c[j], c[j + 1], c[j + 2])).or_insert_with(|| {
+                v.extend_from_slice(&c[j..j + 3]);
+                n
+            })
+        });
+        if k[0] != k[1] && k[1] != k[2] && k[2] != k[0] {
+            idx.extend_from_slice(&k);
+            from.push(t);
+        }
+    }
+    let was = idx.clone();
+    let flips = align_shells(&v, &mut idx).filter(|&n| n > 0)?;
+    let mut out = pos.to_vec();
+    for (i, &t) in from.iter().enumerate() {
+        if idx[i * 3 + 1] != was[i * 3 + 1] {
+            for k in 0..3 {
+                out.swap(t * 9 + 3 + k, t * 9 + 6 + k);
+            }
+        }
+    }
+    Some((out, flips))
+}
+
 /// Каждое ребро — ровно у двух треугольников, обходящих его навстречу
 /// (как manifoldOf в geom.js).
 fn closed_two_manifold(idx: &[usize]) -> bool {
@@ -104,7 +241,7 @@ fn solid_by(tris: &[f64], at: impl Fn([f64; 3]) -> [f64; 3]) -> Option<Manifold>
         p.copy_from_slice(&q);
     }
     fix_orientation(&mut idx);
-    if !closed_two_manifold(&idx) {
+    if !closed_two_manifold(&idx) && (align_shells(&pos, &mut idx).is_none() || !closed_two_manifold(&idx)) {
         return None;
     }
     Manifold::new(&pos, &idx).ok()
@@ -1066,7 +1203,8 @@ pub const JOIN_ATTEMPTS: u32 = 4;
 /// допуска, 2 — без допуска, и копии сдвинуты на единицы микрон (каждая по-своему).
 /// 3 — без допуска, копии округлены до 1 мкм, как в самой модели.
 /// 4…19 — без допуска, сдвиг по восьми октантам: 4…11 те же единицы микрон,
-/// 12…19 втрое дальше (см. JOIN_EXTRA в doc.rs).
+/// 12…19 втрое дальше (см. JOIN_EXTRA в doc.rs), 20…27 и 28…35 — в 10 и 20 раз
+/// (JOIN_FAR там же).
 /// Доводка сдвинутых иногда теряет объём (grid --wide 17200002: 102842 мм³ вместо
 /// 119726), поэтому итог сверяют с объёмом первой попытки
 pub fn join_copies(base: &[f64], body: &[f64], mats: &[f64], attempt: u32) -> Option<Vec<f32>> {
@@ -1083,7 +1221,7 @@ pub fn join_copies(base: &[f64], body: &[f64], mats: &[f64], attempt: u32) -> Op
     for (n, m) in mats.chunks_exact(16).enumerate() {
         let shift = |i: usize| if attempt >= 4 {
             let o = attempt as usize - 4;
-            let k = if o < 8 { 1.0 } else { 3.0 };
+            let k = [1.0, 3.0, 10.0, 20.0][(o / 8).min(3)];
             (if o >> i & 1 == 1 { -k } else { k }) * [0.0021, 0.00135, 0.0027][(i + n) % 3] * (n % 3 + 1) as f64
         } else if attempt == 2 { [0.0021, -0.00135, 0.0027][(i + n) % 3] * (n % 3 + 1) as f64 } else { 0.0 };
         let det = m[0] * (m[5] * m[10] - m[9] * m[6]) - m[4] * (m[1] * m[10] - m[9] * m[2]) + m[8] * (m[1] * m[6] - m[5] * m[2]);
@@ -1444,6 +1582,30 @@ mod tests {
         }
         let s = manifold_boolean(&a, &cube(5.0, 5.0, 5.0, 10.0), Op::Subtract).expect("repaired input");
         assert!((vol(&s) - 875.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn inverted_walls_are_turned_back() {
+        // куб с тремя вывернутыми гранями из шести и полостью, у которой
+        // вывернута одна: одиночный ремонт тут бессилен
+        let mut a = cube(0.0, 0.0, 0.0, 10.0);
+        let mut hole = cube(3.0, 3.0, 3.0, 2.0);
+        let turn = |m: &mut Vec<f64>, t: usize| (0..3).for_each(|c| m.swap(t * 9 + 3 + c, t * 9 + 6 + c));
+        (0..12).for_each(|t| turn(&mut hole, t));
+        (0..2).for_each(|t| turn(&mut hole, t));
+        (4..10).for_each(|t| turn(&mut a, t));
+        let walls = a.clone();
+        a.extend(hole);
+        let f: Vec<f32> = a.iter().map(|&x| x as f32).collect();
+        assert!(crate::turned_edge_count(&f) > 0);
+        let (m, n) = align_mesh(&f).unwrap();
+        assert_eq!((n, crate::turned_edge_count(&m)), (8, 0));
+        assert!((vol(&m) - 992.0).abs() < 1e-3);
+        assert!(align_mesh(&m).is_none(), "ровную сетку не трогает");
+        // не bool_auto: движок общий, его переключает соседний тест engine_switch
+        let s = manifold_boolean(&walls, &cube(5.0, 5.0, 5.0, 10.0), Op::Subtract).unwrap();
+        assert_eq!(crate::turned_edge_count(&s), 0);
+        assert!((vol(&s) - 875.0).abs() < 1e-3, "{}", vol(&s));
     }
 
     #[test]

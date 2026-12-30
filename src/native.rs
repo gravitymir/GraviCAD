@@ -86,6 +86,8 @@ pub fn state(pos: &[f32]) -> Vec<(&'static str, Json)> {
     let bb = |v: [f64; 3]| Json::Arr(v.iter().map(|&x| Json::Num(if x.is_finite() { r3(x) } else { 0.0 })).collect());
     let open = zc_core::open_edge_count(pos);
     let nm = zc_core::non_manifold_edge_count(pos);
+    // рёбра, которые два треугольника обходят в одну сторону: один вывернут
+    let turned = zc_core::turned_edge_count(pos);
     vec![
         ("triangles", Json::Num((pos.len() / 9) as f64)),
         ("volume_mm3", Json::Num(r3(vol))),
@@ -93,8 +95,9 @@ pub fn state(pos: &[f32]) -> Vec<(&'static str, Json)> {
         ("bbox_max", bb(hi)),
         ("open_edges", Json::Num(open as f64)),
         ("nonmanifold_edges", Json::Num(nm as f64)),
+        ("inverted_edges", Json::Num(turned as f64)),
         ("folded_edges", Json::Num(zc_core::folded_edge_count(pos) as f64)),
-        ("printable", Json::Bool(open == 0 && nm == 0)),
+        ("printable", Json::Bool(open == 0 && nm == 0 && turned == 0)),
     ]
 }
 
@@ -174,7 +177,9 @@ pub fn call(name: &str, args: &Json) -> Result<Json, String> {
         }
         "mesh_repair" => {
             let (path, pos) = file_arg(args, "path")?;
-            let fixed = zc_core::solid_bool_finish(&pos, &no_lines()).map_err(|_| "the repair hit a case the core does not handle".to_string())?;
+            // вывернутые участки — к соседям, до сварки и чистки
+            let turned = zc_core::align_mesh(&pos).map(|(m, _)| m);
+            let fixed = zc_core::solid_bool_finish(turned.as_deref().unwrap_or(&pos), &no_lines()).map_err(|_| "the repair hit a case the core does not handle".to_string())?;
             if fixed.is_empty() {
                 return Err("the repair left nothing of the mesh".into());
             }
@@ -246,6 +251,21 @@ mod tests {
         let st = Json::obj(state(&fixed));
         assert_eq!(st.get("volume_mm3").and_then(Json::as_f64), Some(7.0));
         assert_eq!(st.get("printable").and_then(Json::as_bool), Some(true));
+    }
+
+    /// вывернутая грань: счёт рёбер её не видел, printable был true
+    #[test]
+    fn inverted_faces_are_counted() {
+        let mut pos = cube([0., 0., 0.], 10.);
+        for t in 0..2 {
+            (0..3).for_each(|k| pos.swap(t * 9 + 3 + k, t * 9 + 6 + k));
+        }
+        let st = Json::obj(state(&pos));
+        assert_eq!(st.get("open_edges").and_then(Json::as_f64), Some(0.0));
+        assert_eq!(st.get("inverted_edges").and_then(Json::as_f64), Some(4.0));
+        assert_eq!(st.get("printable").and_then(Json::as_bool), Some(false));
+        let (m, n) = zc_core::align_mesh(&pos).unwrap();
+        assert_eq!((n, m), (2, cube([0., 0., 0.], 10.)));
     }
 
     #[test]

@@ -4261,6 +4261,8 @@ function movedWhole(pos, M){
 // grid — нужно тело на сетке 0.001 (перенос копией); целое без сетки (spare)
 // берётся, только если ни одна попытка на неё не легла
 const JOIN_GRID_FOLDS = 20, JOIN_EXTRA = [5, 7, 9, 17, 19, 4, 8, 11, 14, 18], JOIN_EXTRA_BAD = 10;
+// последние попытки — копия дальше, на 0.02 и 0.05 мм (JOIN_FAR в doc.rs)
+const JOIN_FAR = [20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35];
 function joinWhole(pos, body, cur, mats, grid = false, first = true, extra = false){ // first, extra — см. doc.rs
   if(!geomRustOn()) return null;
   const v = new THREE.Vector3(), part = new Float64Array(body.length * 9);
@@ -4293,7 +4295,8 @@ function joinWhole(pos, body, cur, mats, grid = false, first = true, extra = fal
   // берётся, если без неё не вышло ни у одной попытки (has_film в ядре)
   let filmed = null, film0 = null;
   const film = a => geomCoreCall('zc_has_film', a) > 0 && !(film0 ??= geomCoreCall('zc_has_film', pos) > 0);
-  for(const k of [...(first ? [0, 1, 2, 3] : []), ...JOIN_EXTRA]){
+  // ни first, ни extra — только далёкие сдвиги JOIN_FAR
+  for(const k of first || extra ? [...(first ? [0, 1, 2, 3] : []), ...JOIN_EXTRA] : JOIN_FAR){
     if(k === JOIN_EXTRA[0] && (!extra || grid || least > JOIN_EXTRA_BAD)) return spare || filmed;
     const u = profT('bool', () => joinCopiesOrNull(base, part, mats, k));
     if(!u){ if(k === 0) return null; continue; }
@@ -4316,18 +4319,24 @@ function joinWhole(pos, body, cur, mats, grid = false, first = true, extra = fal
     const gp = w.out.map(x => Math.fround(Math.round(x*1000) / 1000) + 0);
     const g = foldKinds(gp)[0] > JOIN_GRID_FOLDS ? null : good(gp);
     const on = g && g.list ? g : w;
-    if(film(on.out)){ filmed = filmed || on.list; if(k === 0) least = 0; continue; }
+    if(film(on.out)){ if(first || extra) filmed = filmed || on.list; if(k === 0) least = 0; continue; }
     if(on === g || !grid || k === 0) return on.list;
     spare = spare || w.list;
   }
   return filmed;
 }
 // тело с копией осталось с дефектами — соединить без промежуточного
-// округления (joinWhole); true — вышло целым и принято (бит в бит с doc.rs)
-function joinTail(pos, body, mats){
+// округления (joinWhole); true — вышло целым и принято. Массив (many) это уже
+// пробовал — ему только далёкие сдвиги (бит в бит с doc.rs)
+function joinTail(pos, body, mats, many = false){
   const now = mesh.geometry.attributes.position.array;
-  if(!geomRustOn() || (openEdgeCount() + nonManifoldEdgeCount() === 0 && foldKinds(now)[0] === 0)) return false;
-  const whole = joinWhole(pos, body, trisOfArray(pos), mats, mats[0].determinant() > 0);
+  if(!geomRustOn()) return false;
+  const bad = openEdgeCount() + nonManifoldEdgeCount() + foldKinds(now)[0];
+  if(bad === 0) return false;
+  // зеркалу далёкий сдвиг не годится: половины разошлись бы от плоскости
+  const cur = trisOfArray(pos), turn = mats[0].determinant() > 0;
+  const whole = (many ? null : joinWhole(pos, body, cur, mats, turn))
+    || (turn && bad <= JOIN_EXTRA_BAD ? joinWhole(pos, body, cur, mats, false, false, false) : null);
   if(!whole){ setMeshFromArray(now); return false; }
   const w = new Float32Array(whole.length * 9);
   let i = 0;
@@ -4435,7 +4444,7 @@ function bodyMove(pos, body, mats, keep, many = mats.length > 1, pin = true, ext
   }
   // перенос или зеркало с копией так и остались с дефектами — соединить без
   // промежуточного округления, как массив (бит в бит с doc.rs)
-  if(join && !many && keep && usedBool && joinTail(pos, body, mats)){ usedBool = 'boolmesh'; gap = null; }
+  if(join && keep && usedBool && joinTail(pos, body, mats, many)){ usedBool = 'boolmesh'; gap = null; }
   profMark('folds');
   return {arr: mesh.geometry.attributes.position.array, engine: usedBool || '', gap};
 }

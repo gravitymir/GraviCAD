@@ -1791,6 +1791,11 @@ const JOIN_GRID_FOLDS: usize = 20;
 /// JOIN_EXTRA_BAD дефектов: где их десятки, не помогло ни одно (22400000)
 const JOIN_EXTRA: [[u32; 5]; 2] = [[5, 7, 9, 17, 19], [4, 8, 11, 14, 18]];
 const JOIN_EXTRA_BAD: usize = 10;
+/// Последние попытки — копия дальше, на 0.02 и 0.05 мм: грань копии легла на
+/// грань тела под углом в сотые доли градуса, и на длине в десятки мм зазор
+/// больше любого сдвига из JOIN_EXTRA (gear --wide 69400016). Только когда
+/// тело иначе остаётся с дефектами, и их не больше JOIN_EXTRA_BAD
+const JOIN_FAR: [[u32; 4]; 4] = [[20, 21, 22, 23], [24, 25, 26, 27], [28, 29, 30, 31], [32, 33, 34, 35]];
 
 /// все копии массива разом (zc_core::join_copies); None — копии ничего не
 /// касаются (булева не нужна) или тело вышло с дырами либо загибами.
@@ -1798,6 +1803,7 @@ const JOIN_EXTRA_BAD: usize = 10;
 /// у массива сразу за первыми, у зеркала отдельно и последними (сдвиг
 /// плоскости помогает чаще; plate --wide 24400000: 31 с → 54, когда они шли
 /// перед ним).
+/// Ни того, ни другого — только далёкие сдвиги JOIN_FAR.
 /// `grid` — нужно тело на сетке 0.001: без сетки его рвёт следующий поворот
 /// (тест a_rotate_after_a_copy_leaves_no_folds_on_final). Целое, но не
 /// легшее на сетку берётся, только если ни одна попытка на неё не легла:
@@ -1895,6 +1901,9 @@ fn join_whole(pos: &[f32], body: &[usize], cur: &[[V3; 3]], mats: &[crate::xform
             Ok(Err(n)) => least = least.min(n),
             Err(()) => {}
         }
+    }
+    if !first && !extra {
+        return JOIN_FAR.iter().find_map(|ks| wave(ks).into_iter().find_map(|r| Some(r.ok()?.ok()?.0).filter(|u| !film(u))));
     }
     if !extra || grid || least > JOIN_EXTRA_BAD {
         return spare.or(filmed);
@@ -2050,12 +2059,18 @@ fn moved_whole(pos: &[f32], m: &crate::xform::M4, d: &Doc) -> Option<Vec<f32>> {
 }
 
 /// тело с копией осталось с дефектами — соединить без промежуточного
-/// округления (join_whole); true — вышло целым и принято
-fn join_tail(d: &mut Doc, pos: &[f32], body: &[usize], mats: &[crate::xform::M4]) -> bool {
-    if zc_core::bool_engine() != "boolmesh" || (tears(&d.mesh) == 0 && zc_core::fold_kinds(&d.mesh).0 == 0) {
+/// округления (join_whole); true — вышло целым и принято. Массив (`many`)
+/// это уже пробовал — ему только далёкие сдвиги
+fn join_tail(d: &mut Doc, pos: &[f32], body: &[usize], mats: &[crate::xform::M4], many: bool) -> bool {
+    let bad = tears(&d.mesh) + zc_core::fold_kinds(&d.mesh).0;
+    if zc_core::bool_engine() != "boolmesh" || bad == 0 {
         return false;
     }
-    let Some(w) = join_whole(pos, body, &tris_of(pos), mats, crate::xform::det(&mats[0]) > 0.0, true, false, d) else { return false };
+    let cur = tris_of(pos);
+    let turn = crate::xform::det(&mats[0]) > 0.0;
+    // зеркалу далёкий сдвиг не годится: половины разошлись бы от плоскости
+    let near = if many { None } else { join_whole(pos, body, &cur, mats, turn, true, false, d) };
+    let Some(w) = near.or_else(|| if turn && bad <= JOIN_EXTRA_BAD { join_whole(pos, body, &cur, mats, false, false, false, d) } else { None }) else { return false };
     d.mesh = w;
     d.fold_gap0 = None;
     zc_core::note_boolmesh();
@@ -2256,8 +2271,8 @@ fn apply_body_transform(d: &mut Doc, tris: Option<Vec<usize>>, mats: &[crate::xf
     // тела (sphere --wide 22500003: 50115 → 79502 мм³). Только когда хвосты
     // не справились: такое тело хуже переносит следующий поворот (тест
     // a_rotate_after_a_copy_leaves_no_folds_on_final)
-    if join && !many && keep && used_bool {
-        join_tail(d, &pos, &body, mats);
+    if join && keep && used_bool {
+        join_tail(d, &pos, &body, mats, many);
     }
     d.hard = new_hard;
     d.guides = new_guides;
@@ -2636,7 +2651,7 @@ fn transform_body(d: &mut Doc, a: &Json) -> Result<Json, String> {
             // лечилки держатся линий исходной модели, как в apply_body_transform
             // (и как во вкладке: там линии переезжают последними)
             let moved = std::mem::replace(&mut d.guides, g0);
-            let whole = !d.last_bool.is_empty() && join_tail(d, &m0, &list, &mats);
+            let whole = !d.last_bool.is_empty() && join_tail(d, &m0, &list, &mats, false);
             d.guides = moved;
             if whole {
                 d.last_bool = zc_core::last_bool_engine();
@@ -3386,6 +3401,28 @@ fn extrude_face(d: &mut Doc, a: &Json) -> Result<Json, String> {
                         padded = true;
                     }
                     None => d.mesh = before,
+                }
+                // призма легла на соседнюю стенку точь-в-точь и не срослась —
+                // между ними щель нулевой толщины, на которой спотыкается
+                // следующая булева (shelf --wide 69200006). Ещё раз: призма
+                // заходит в стенки и в саму грань на 0.01 мм
+                if padded && !wall.is_empty() && zc_core::has_film(&d.mesh) && !zc_core::has_film(&snap_pos) {
+                    let old = d.mesh.clone();
+                    let engine = d.last_bool;
+                    let prism = face::prism_range_moved(&snap_pos, &tris, n, -0.01, applied, &wall);
+                    let body = tri_list(&snap_pos);
+                    let res = if big { face::exact_bool(&body, &prism, zc_core::Op::Union) } else { csg(d, &body, &prism, zc_core::Op::Union).ok() };
+                    let whole = res.is_some_and(|res| {
+                        let mut o = Vec::new();
+                        face::q_tris(&res, &mut o);
+                        d.mesh = o;
+                        heal_after_bool(d);
+                        tears(&d.mesh) == 0 && zc_core::fold_kinds(&d.mesh).0 == 0 && !zc_core::has_film(&d.mesh) && same_volume(mesh_volume(&old), mesh_volume(&d.mesh))
+                    });
+                    if !whole {
+                        d.mesh = old;
+                        d.last_bool = engine;
+                    }
                 }
             }
             if !padded {
@@ -6674,7 +6711,10 @@ pub fn call(name: &str, args: &Json) -> Result<Json, String> {
     let opens = name == "open_project" || name == "import_3mf";
     // пустое тело после шага (вычли всё) — undo его вернёт, как во вкладке
     let undoable = name == "undo" && !d.undo.is_empty();
-    if d.mesh.is_empty() && name != "new_shape" && !opens && !undoable {
+    // и правка истории вернёт: шаг, стёрший тело, можно поправить обратно
+    // (grid --wide 70400018: вырез глубже плиты, прежнюю глубину не вернуть)
+    let editable = matches!(name, "edit_step" | "delete_step" | "get_history") && !d.hist.is_empty();
+    if d.mesh.is_empty() && name != "new_shape" && !opens && !undoable && !editable {
         return Err("there is no model yet — start with new_shape".into());
     }
     let record = RECORDED.contains(&name);
@@ -7450,6 +7490,62 @@ mod tests {
             assert_eq!(zc_core::fold_kinds(&d.mesh).0, 0, "{args}");
             assert_eq!((zc_core::open_edge_count(&d.mesh), zc_core::non_manifold_edge_count(&d.mesh)), (0, 0), "{args}");
         }
+    }
+    #[test]
+    fn a_fillet_in_a_short_neck_does_not_turn_the_wall() {
+        // добавка в шейке 3 мм: дотянутый торец переходил через диагональ
+        // большой грани, и та ложилась на саму себя (pyramid --wide
+        // 7600000000000, на dell)
+        let mut d = Doc::empty(0);
+        for (t, a) in [
+            ("new_shape", r#"{"shape": "pyramid", "size": 40}"#),
+            ("mirror_body", r#"{"plane_point": [21.5794, 19.7255, 36.8411], "plane_normal": [0, 0, 1], "mode": "join"}"#),
+            ("bevel_edges", r#"{"edges": "along_x", "size": 1.05, "segments": 1}"#),
+            ("pattern_body", r#"{"axis_point": [35.7309, 36.6106, 65.1435], "axis": [0, 0, 1], "count": 3, "angle": 90}"#),
+            ("transform_body", r#"{"move": [1.23, -1.63, -1.91], "copies": 1}"#),
+        ] {
+            exec(&mut d, t, &Json::parse(a).unwrap()).unwrap();
+            assert!(!crate::shell::self_cross(&tris_of(&d.mesh)), "{t}");
+            assert_eq!((tears(&d.mesh), zc_core::fold_kinds(&d.mesh).0), (0, 0), "{t}");
+        }
+    }
+    #[test]
+    fn a_pad_against_a_slope_leaves_no_slit() {
+        // призма ложилась на наклонную стенку полки, и между ними оставалась
+        // щель нулевой толщины; копия полки на ней давала загиб
+        // (shelf --wide 69200006, на dell)
+        let path = format!("{}/tests/fixtures/bench_shelf.3mf", env!("CARGO_MANIFEST_DIR")).replace('\\', "/");
+        let mut d = Doc::empty(0);
+        import_3mf(&mut d, &Json::parse(&format!(r#"{{"path":"{}"}}"#, path)).unwrap()).unwrap();
+        for (t, a) in [
+            ("add_hole", r#"{"point": [105.6037, 222.0025, 2.5037], "normal": [-0.7071, 0.0, 0.7071], "diameter": 3.4, "depth": 3.3}"#),
+            ("cut_through", r#"{"point": [67.125, 67.9468, 2.0], "normal": [-0.0, 0.0, 1.0]}"#),
+            ("extrude_face", r#"{"point": [49.6962, 245.0, 52.6455], "normal": [0.0, -1.0, 0.0], "distance": 1.11}"#),
+            ("bevel_edges", r#"{"points": [[0.0, 36.0, 19.0]], "size": 0.41, "segments": 1}"#),
+            ("transform_body", r#"{"move": [0.61, -4.38, 2.35], "copies": 1}"#),
+        ] {
+            exec(&mut d, t, &Json::parse(a).unwrap()).unwrap();
+            assert!(!zc_core::has_film(&d.mesh) || t == "transform_body", "{t}");
+        }
+        assert_eq!((tears(&d.mesh), zc_core::fold_kinds(&d.mesh).0), (0, 0));
+    }
+    #[test]
+    fn a_half_turn_onto_the_own_face_leaves_no_folds() {
+        // ось массива лежит в грани тела: копия встаёт гранью к грани под
+        // углом в сотые доли градуса (gear --wide 69400016, на dell)
+        let mut d = Doc::empty(0);
+        for (t, a) in [
+            ("new_shape", r#"{"shape": "gear"}"#),
+            ("extrude_face", r#"{"point": [-35.5402, 11.2718, 11.0], "normal": [0.0, 0.0, 1.0], "distance": 5.69}"#),
+            ("transform_body", r#"{"rotate": {"axis": [1, 0, 0], "angle": 30}}"#),
+            ("lay_flat", r#"{"point": [18.3974, 5.9517, 2.1442], "normal": [-0.0001, 0.5006, -0.8657]}"#),
+            ("loft_profiles", r#"{"profile_a": [[-27.4687, 63.864, 7.0866], [-27.4687, 63.8617, 4.0984], [-30.1765, 62.598, 4.0994], [-30.1765, 62.6003, 7.0876]], "profile_b": [[-29.8024, 70.5731, 7.8036], [-29.8024, 70.5697, 3.3709], [-33.8192, 68.6951, 3.3724], [-33.8192, 68.6985, 7.8051]], "operation": "cut"}"#),
+            ("pattern_body", r#"{"axis_point": [53.5416, 25.2762, 16.7374], "axis": [0, 1, 0], "count": 2, "angle": 360}"#),
+        ] {
+            exec(&mut d, t, &Json::parse(a).unwrap()).unwrap();
+        }
+        assert_eq!((tears(&d.mesh), zc_core::fold_kinds(&d.mesh).0), (0, 0));
+        assert!(!zc_core::has_film(&d.mesh));
     }
     #[test]
     fn a_copy_beside_a_frustum_keeps_the_clean_boolean() {

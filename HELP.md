@@ -674,7 +674,7 @@ Name the part of the body under a point, or place a hotspot there. Names are the
 
 ### `mesh_check`
 
-Check a mesh file (STL, 3MF or a GraviCAD .zcad project) without opening the editor (works with no browser tab): triangle count, volume (mm³), bounding box, open edges and edges shared by three or more faces (both 0 = a closed solid a slicer accepts), folded edges. The file is a path or a name in exports/.
+Check a mesh file (STL, 3MF or a GraviCAD .zcad project) without opening the editor (works with no browser tab): triangle count, volume (mm³), bounding box, open edges and edges shared by three or more faces (both 0 = a closed solid a slicer accepts), inverted edges (two triangles walk the edge the same way: one side faces inwards; printable needs 0), folded edges. The file is a path or a name in exports/.
 
 | параметр | тип | нужен | описание |
 |---|---|---|---|
@@ -682,7 +682,7 @@ Check a mesh file (STL, 3MF or a GraviCAD .zcad project) without opening the edi
 
 ### `mesh_repair`
 
-Repair a mesh file (STL, 3MF or .zcad) without opening the editor (works with no browser tab): the same repair the editor runs after a boolean — weld split points, close cracks and T-junctions, drop slivers, unfold folded pairs. Writes the result to exports/ (STL, or 3MF with format) and reports the state before and after. The model in the editor is not touched.
+Repair a mesh file (STL, 3MF or .zcad) without opening the editor (works with no browser tab): the same repair the editor runs after a boolean — turn inverted faces outwards, weld split points, close cracks and T-junctions, drop slivers, unfold folded pairs. Writes the result to exports/ (STL, or 3MF with format) and reports the state before and after. The model in the editor is not touched.
 
 | параметр | тип | нужен | описание |
 |---|---|---|---|
