@@ -55,7 +55,7 @@ mod inspect;
 pub use inspect::{inspect, InspectOpts};
 mod text;
 pub use text::text_carve;
-pub use slivers::{collapse_short_edges, flip_fold_needles, flip_needles, tidy_slivers, weld_tiny_edges, Lock};
+pub use slivers::{collapse_short_edges, flip_fold_needles, flip_needles, retile_flat, tidy_slivers, weld_tiny_edges, Lock};
 
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};

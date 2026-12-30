@@ -699,6 +699,136 @@ fn flip_needles_in(pos: &[f32], h_max: f64, max_passes: usize, only: Option<&[bo
     Some(out)
 }
 
+// ---------- retileFlat ----------
+
+/// Плоская грань после булевой замощена веером: из одной дальней вершины к
+/// каждому отрезку круга идёт игла в десятки мм длиной и в микроны толщиной.
+/// `flip_needles` её не берёт: сосед через длинное ребро — такая же игла.
+/// Здесь диагонали переставляются по Делоне (сумма углов напротив ребра
+/// больше 180°) внутри плоского куска вокруг каждой щепки тоньше `h_max`;
+/// вершины и край куска на месте, куски без щепок не трогаются. Плоский —
+/// все четыре вершины пары ближе 0.5 мкм к плоскости большего треугольника.
+/// Только у команд с файлами (`mesh_boolean`, `mesh_repair`), двойника в JS
+/// нет. `None` — щепок нет или их не стало меньше
+pub fn retile_flat(pos: &[f32], h_max: f64) -> Option<Vec<f32>> {
+    const FLAT: f64 = 5e-4;
+    let flat = retile(pos, h_max, FLAT, false);
+    let round = retile(flat.as_deref().unwrap_or(pos), h_max, h_max, true);
+    round.or(flat)
+}
+
+/// `near` — второй заход, для кривых граней (край инструмента почти касается
+/// сферы): допуск плоскости `tol` больше, зато переставляются только пары,
+/// где есть щепка
+fn retile(pos: &[f32], h_max: f64, tol: f64, near: bool) -> Option<Vec<f32>> {
+    let m = keyed(pos);
+    let p = &m.p;
+    let mut tris: Vec<[u32; 3]> = m.key_at.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect();
+    let at = |i: u32| p[i as usize];
+    let cr = |a: u32, b: u32, c: u32| cross(sub(at(b), at(a)), sub(at(c), at(a)));
+    let thin = |k: &[u32; 3]| {
+        let l = (0..3).map(|j| len(sub(at(k[j]), at(k[(j + 1) % 3])))).fold(0.0, f64::max);
+        l > 0.0 && len(cr(k[0], k[1], k[2])) / l < h_max
+    };
+    let seeds: Vec<usize> = (0..tris.len()).filter(|&t| thin(&tris[t])).collect();
+    if seeds.is_empty() {
+        return None;
+    }
+    let mut edge: std::collections::HashMap<(u32, u32), usize> = std::collections::HashMap::new();
+    for (t, k) in tris.iter().enumerate() {
+        for j in 0..3 {
+            if edge.insert((k[j], k[(j + 1) % 3]), t).is_some() {
+                return None; // ребро на три грани — замощать нечего
+            }
+        }
+    }
+    let third = |k: &[u32; 3], a: u32, b: u32| k.iter().copied().find(|&x| x != a && x != b);
+    // нормаль большего из пары через ребро a–b, если пара плоская
+    let flat = |t: &[u32; 3], u: &[u32; 3], v: u32, w: u32| -> Option<V3> {
+        let (nt, nu) = (cr(t[0], t[1], t[2]), cr(u[0], u[1], u[2]));
+        let (n, o, x) = if len_sq(nt) >= len_sq(nu) { (nt, t[0], w) } else { (nu, u[0], v) };
+        let l = len(n);
+        if l < 1e-9 || dot(sub(at(x), at(o)), n).abs() / l > tol {
+            return None;
+        }
+        Some([n[0] / l, n[1] / l, n[2] / l])
+    };
+    let mut seen = vec![false; tris.len()];
+    let mut queue: std::collections::VecDeque<(u32, u32)> = std::collections::VecDeque::new();
+    let mut stack = seeds.clone();
+    seeds.iter().for_each(|&t| seen[t] = true);
+    while let Some(t) = stack.pop() {
+        let k = tris[t];
+        for j in 0..3 {
+            let (a, b) = (k[j], k[(j + 1) % 3]);
+            let Some(&u) = edge.get(&(b, a)) else { continue };
+            let (Some(v), Some(w)) = (third(&k, a, b), third(&tris[u], a, b)) else { continue };
+            if flat(&k, &tris[u], v, w).is_none() {
+                continue;
+            }
+            queue.push_back((a, b));
+            if !near && !seen[u] {
+                seen[u] = true;
+                stack.push(u);
+            }
+        }
+    }
+    // каждая перестановка уменьшает сумму описанных кругов — запас на округление
+    let mut left = queue.len() * 40;
+    let mut changed = false;
+    while let Some((a, b)) = queue.pop_front() {
+        if left == 0 {
+            break;
+        }
+        left -= 1;
+        let (Some(&t), Some(&u)) = (edge.get(&(a, b)), edge.get(&(b, a))) else { continue };
+        let (Some(v), Some(w)) = (third(&tris[t], a, b), third(&tris[u], a, b)) else { continue };
+        if t == u || v == w || edge.contains_key(&(v, w)) || edge.contains_key(&(w, v)) {
+            continue;
+        }
+        if near && !thin(&tris[t]) && !thin(&tris[u]) {
+            continue;
+        }
+        let Some(n) = flat(&tris[t], &tris[u], v, w) else { continue };
+        let corner = |o: u32, sg: f64| {
+            let (x, y) = (sub(at(a), at(o)), sub(at(b), at(o)));
+            (dot(x, y), sg * dot(cross(x, y), n))
+        };
+        let ((c1, s1), (c2, s2)) = (corner(v, 1.0), corner(w, -1.0));
+        let scale = len(sub(at(a), at(v))) * len(sub(at(b), at(v))) * len(sub(at(a), at(w))) * len(sub(at(b), at(w)));
+        if c1 * s2 + s1 * c2 >= -1e-9 * scale {
+            continue;
+        }
+        let (n1, n2) = (cr(a, w, v), cr(w, b, v));
+        if dot(n1, n) <= 1e-7 || dot(n2, n) <= 1e-7 {
+            continue;
+        }
+        edge.remove(&(a, b));
+        edge.remove(&(b, a));
+        tris[t] = [a, w, v];
+        tris[u] = [w, b, v];
+        for x in [t, u] {
+            for j in 0..3 {
+                edge.insert((tris[x][j], tris[x][(j + 1) % 3]), x);
+            }
+        }
+        for e in [(a, w), (w, b), (b, v), (v, a)] {
+            queue.push_back(e);
+        }
+        changed = true;
+    }
+    if !changed || tris.iter().filter(|k| thin(k)).count() >= seeds.len() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(tris.len() * 9);
+    for k in &tris {
+        for &x in k {
+            emit(&mut out, p[x as usize]);
+        }
+    }
+    Some(out)
+}
+
 // ---------- unfoldFlat ----------
 
 /// `unfoldFlat(pos)`: плоская щепка t = (a, b, v), перевёрнутая на соседа
