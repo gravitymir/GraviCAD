@@ -140,6 +140,7 @@ pub fn round_faces(pos: &[f32], recorded: Option<&Json>) -> Json {
     let nt = pos.len() / 9;
     let r3 = |v: V3, n: usize| Json::Arr(v.iter().map(|&x| Json::Num(fixed(x, n))).collect());
     let mut out = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
     for j in list {
         let s = Surf::from_json(j);
         if s.k == 0 {
@@ -200,7 +201,15 @@ pub fn round_faces(pos: &[f32], recorded: Option<&Json>) -> Json {
             }
         }
         e.push(("triangles", Json::Num(cnt as f64)));
-        out.push(Json::obj(e));
+        // одна стенка — одна запись: правка глубины туда и обратно в старом
+        // проекте (снимок base без surfs) оставляла рядом с новой
+        // поверхностью прежнюю, и отверстие называлось дважды
+        let e = Json::obj(e);
+        let same = e.dump();
+        if !seen.contains(&same) {
+            seen.push(same);
+            out.push(e);
+        }
     }
     Json::Arr(out)
 }

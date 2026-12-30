@@ -223,6 +223,8 @@ fn run(a: &Args) -> Result<i32, String> {
     let kinds = ops::kinds(a.wide, &a.ops);
     let trace = std::env::var("STRESS_TRACE").is_ok_and(|v| !v.is_empty());
     let mut stats = Stats::default();
+    // модель не равна своей истории; операции дольше 10 с
+    let (mut drifts, mut slow_ops) = (Vec::<J>::new(), Vec::<J>::new());
     let (mut fails, mut refusals, mut setup_fails) = (Vec::<J>::new(), Vec::<J>::new(), Vec::<(String, String)>::new());
     let mut broken = 0;
     let mut by_tool: Vec<(&str, usize)> = Vec::new();
@@ -316,10 +318,15 @@ fn run(a: &Args) -> Result<i32, String> {
                             what.push(format!("EDIT round trip differs: {} -> {}, replay again -> {}", cut(&s0.print, 160), cut(&s2.print, 160), cut(&s3.print, 160)));
                         } else {
                             stats.replay_drift += 1;
+                            println!("{m:<8} seed {seed} step {step}  DRIFT {} -> {}", cut(&s0.print, 160), cut(&s2.print, 160));
+                            drifts.push(obj! {"model" => m.as_str(), "seed" => seed as i64, "step" => step, "was" => s0.print.as_str(), "now" => s2.print.as_str(), "chain" => chain.clone()});
                         }
                     }
                 }
                 let bad = !what.is_empty();
+                if dt > 10.0 {
+                    slow_ops.push(obj! {"model" => m.as_str(), "seed" => seed as i64, "step" => step, "tool" => tool, "time" => round(dt, 1)});
+                }
                 if dt > 20.0 {
                     what.push(format!("SLOW {dt:.0} s"));
                 }
@@ -337,7 +344,7 @@ fn run(a: &Args) -> Result<i32, String> {
     }
     let n = fails.len();
     let sf: Vec<J> = setup_fails.iter().map(|(m, e)| obj! {"model" => m.as_str(), "error" => e.as_str()}).collect();
-    let out = obj! {"stats" => stats.json(), "fails" => fails, "refusals" => refusals, "setup_fails" => sf};
+    let out = obj! {"stats" => stats.json(), "fails" => fails, "refusals" => refusals, "setup_fails" => sf, "drifts" => drifts, "slow_ops" => slow_ops};
     if let Some(d) = report.parent() {
         let _ = std::fs::create_dir_all(d);
     }

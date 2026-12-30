@@ -6479,6 +6479,17 @@ fn load_project(d: &mut Doc, p: &Json, name: &str) -> Result<(), String> {
         d.mesh = m;
     }
     d.hist = norm_hist(p.get("history"));
+    // старый проект: в снимке base нет круглых поверхностей — берём
+    // поверхности файла. Без них повтор истории оставлял текущие, и после
+    // правки глубины рядом с отверстием жила стенка прежнего
+    let sf = d.get("surfs").cloned().unwrap_or_else(arr);
+    if let Some(Json::Obj(kv)) = d.hist.first_mut() {
+        if let Some((_, Json::Obj(sn))) = kv.iter_mut().find(|(k, _)| k == "snap") {
+            if !sn.iter().any(|(k, _)| k == "surfs") {
+                sn.push(("surfs".to_string(), sf));
+            }
+        }
+    }
     d.name = strip_ext(name, &[".zcad"]);
     Ok(())
 }
@@ -7729,6 +7740,27 @@ mod tests {
             edit_step(&mut d, &j(&format!(r#"{{"index":17,"args":{{"r2":{r2}}}}}"#))).unwrap();
         }
         assert_eq!(n(&d), n0);
+    }
+    /// глубина отверстия туда и обратно в старом проекте (снимок base без
+    /// surfs): отверстие одно, а не два (shelf --wide 63400003)
+    #[test]
+    fn a_hole_depth_edited_back_is_listed_once() {
+        let mut d = Doc::empty(0);
+        let j = |s: &str| Json::parse(s).unwrap();
+        import_3mf(&mut d, &j(&format!(r#"{{"path":"{}/tests/fixtures/bench_shelf.3mf"}}"#, env!("CARGO_MANIFEST_DIR").replace('\\', "/")))).unwrap();
+        let a = r#"{"point":[40.8579,36.0,35.2608],"normal":[0.0,-1.0,0.0],"diameter":7.5,"depth":5.0}"#;
+        exec(&mut d, "add_hole", &j(a)).unwrap();
+        d.hist.push(Json::obj(vec![("command", Json::str("add_hole")), ("args", j(a)), ("status", Json::str("ok")), ("change", Json::Null)]));
+        let faces = |d: &Doc| crate::paint::round_faces(&d.mesh, d.get("surfs")).dump();
+        let was = faces(&d);
+        let i = d.hist.len() - 1;
+        for depth in ["6.16", "5.0"] {
+            edit_step(&mut d, &j(&format!(r#"{{"index":{i},"args":{{"depth":{depth}}}}}"#))).unwrap();
+            // и на полпути стенка одна: от прежней глубины ничего не остаётся
+            let Json::Arr(l) = crate::paint::round_faces(&d.mesh, d.get("surfs")) else { panic!() };
+            assert_eq!(l.len(), 1, "depth {depth}");
+        }
+        assert_eq!(faces(&d), was);
     }
     /// цепочка команд (отказ — не сбой): в конце ни дыр, ни загибов
     fn chain_stays_whole(chain: &[(&str, &str)]) {

@@ -19,7 +19,9 @@
            грани не вернулись и повторная пересборка с теми же числами даёт
            другое. Если повтор совпал, сетка файла просто не равна своей
            истории (собрана старым движком) — это считается отдельно
-           (model != its history), не сбой.
+           (model != its history), не сбой: строка DRIFT и раздел drifts
+           отчёта с цепочкой.
+Время операций дольше 10 с — в разделе slow_ops отчёта.
 Если не собралась сама модель (нет файла для import_3mf), модель
 пропускается с криком: прогон по сетке прошлого прогона ничего не значит.
 Отказ команды (ошибка) — не сбой: инструмент честно сказал «нельзя».
@@ -299,6 +301,7 @@ def delete_args(rng):
     return {'index': rng.choice(ok[1:])} if len(ok) > 1 else None
 
 
+drifts, slow_ops = [], []  # модель не равна своей истории; операции дольше 10 с
 fails, refusals, stats = [], [], {'ops': 0, 'refused': 0, 'ok': 0, 'wedges': 0, 'undo_checks': 0, 'edit_checks': 0, 'replay_drift': 0}
 setup_fails = []
 
@@ -368,6 +371,8 @@ for m in A.models.split(','):
             if h1[2] > h0[2]:
                 what.append('FOLDS %d->%d' % (h0[2], h1[2]))
             slow = ['SLOW %.0f s' % dt] if dt > 20 else []
+            if dt > 10:
+                slow_ops.append({'model': m, 'seed': seed, 'step': step, 'tool': tool, 'time': round(dt, 1)})
             if h1[3] > h0[3]:
                 stats['wedges'] += 1  # операция дала честный тонкий клин
             # отмена: модель и круглые грани — ровно как до прошлой операции
@@ -405,6 +410,8 @@ for m in A.models.split(','):
                             json.dumps(s0['print'])[:160], json.dumps(s2['print'])[:160], json.dumps(s3['print'])[:160]))
                     else:
                         stats['replay_drift'] += 1
+                        drifts.append({'model': m, 'seed': seed, 'step': step, 'was': s0['print'], 'now': s2['print'], 'chain': list(chain)})
+                        print('%-8s seed %d step %d  DRIFT %s -> %s' % (m, seed, step, json.dumps(s0['print'])[:160], json.dumps(s2['print'])[:160]), flush=True)
             bad = bool(what)
             what += slow
             if what:
@@ -416,7 +423,7 @@ for m in A.models.split(','):
             stats['ok'] += 1
     print('# %s done: %s, fails so far %d' % (m, json.dumps(stats), len(fails)), flush=True)
 
-json.dump({'stats': stats, 'fails': fails, 'refusals': refusals, 'setup_fails': setup_fails}, open(os.path.join(ROOT, A.report), 'w'), indent=1)
+json.dump({'stats': stats, 'fails': fails, 'refusals': refusals, 'setup_fails': setup_fails, 'drifts': drifts, 'slow_ops': slow_ops}, open(os.path.join(ROOT, A.report), 'w'), indent=1)
 by_tool = {}
 for f in refusals:
     by_tool[f['tool']] = by_tool.get(f['tool'], 0) + 1

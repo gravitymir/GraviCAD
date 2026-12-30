@@ -1017,7 +1017,10 @@ function roundFacesList(){
       }
     }
     e.triangles = cnt;
-    out.push(e);
+    // одна стенка — одна запись: в старом проекте (снимок base без surfs)
+    // правка глубины туда и обратно оставляла рядом с новой поверхностью
+    // прежнюю, и отверстие называлось дважды
+    if(!out.some(o => JSON.stringify(o) === JSON.stringify(e))) out.push(e);
   }
   return out;
 }
@@ -13074,7 +13077,14 @@ function loadProjectData(d, name){
   extractEdges();
   // история шагов (если сохранена): правка шага пересоберёт модель с нуля.
   // После чистки щепок — она меняет сетку, и отпечаток истории разошёлся бы
-  try{ zcHistFromJSON(d.history); }catch(err){ zcHist = []; zcHistFp = null; console.warn('history not loaded', err); }
+  try{
+    zcHistFromJSON(d.history);
+    // старый проект: в снимке base нет круглых поверхностей — берём
+    // поверхности файла. Без них повтор истории оставлял текущие, и после
+    // правки глубины рядом с отверстием жила стенка прежнего
+    const b0 = zcHist.length ? zcHist[0].snap : null;
+    if(b0 && !Array.isArray(b0.surfs)) b0.surfs = curvedSurfs.map(S => JSON.parse(JSON.stringify(S)));
+  }catch(err){ zcHist = []; zcHistFp = null; console.warn('history not loaded', err); }
   // единичные почти нулевые треугольники (свой файл после булевых) чистим
   // молча — сообщение каждый раз пугало; заметная чистка (старые файлы) видна
   if(fixed > 4) warnTip('Cleaned ' + fixed + ' sliver triangles from this file');
