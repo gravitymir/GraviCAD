@@ -903,6 +903,14 @@ impl Probe {
     /// (расстояние, номер треугольника) по возрастанию расстояния; cull —
     /// материал FrontSide (задние грани мимо), иначе DoubleSide
     pub fn hits(&self, origin: V3, dir: V3, far: f64, cull: bool) -> Vec<(f64, usize)> {
+        self.hits_among(&mut (0..self.pos.len() / 9), origin, dir, far, cull)
+    }
+    /// номера треугольников, чей габарит не дальше r от точки, по возрастанию
+    pub fn near(&self, p: V3, r: f64) -> Vec<usize> {
+        self.pos.chunks_exact(9).enumerate().filter(|(_, t)| !crate::solids::box_apart(t, p, r)).map(|(i, _)| i).collect()
+    }
+    /// hits среди данных треугольников (номера по возрастанию)
+    pub fn hits_among(&self, tris: &mut dyn Iterator<Item = usize>, origin: V3, dir: V3, far: f64, cull: bool) -> Vec<(f64, usize)> {
         let dd = dot(sub(self.center, origin), dir);
         let dsq = if dd < 0.0 {
             dot(sub(origin, self.center), sub(origin, self.center))
@@ -915,7 +923,13 @@ impl Probe {
         }
         let ldir = normalize(dir);
         let mut out: Vec<(f64, usize)> = Vec::new();
-        for (i, t) in self.pos.chunks_exact(9).enumerate() {
+        // короткий луч: треугольник дальше far (с запасом 1 мм) не задеть
+        let near = far + 1.0;
+        for i in tris {
+            let t = &self.pos[i * 9..i * 9 + 9];
+            if crate::solids::box_apart(t, origin, near) {
+                continue;
+            }
             let (a, b, c) = (at(t, 0), at(t, 3), at(t, 6));
             if let Some(tt) = ray_tri_c(origin, ldir, a, b, c, cull) {
                 let hit = adds(origin, ldir, tt);

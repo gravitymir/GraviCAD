@@ -6236,7 +6236,7 @@ function analyzeBevelEdge(pts){
     if(off.addScaledVector(e, -off.dot(e)).length() > 0.02) return {err: 'Only straight edges can be beveled'};
   }
   const ka = keyOf(pts[0].x, pts[0].y, pts[0].z), kb = keyOf(pts[1].x, pts[1].y, pts[1].z);
-  const tr = trisOnEdge(ka, kb);
+  const tr = trisOnEdge(ka, kb, pts[0]);
   if(tr.length !== 2) return {err: 'Edge must join exactly two faces'};
   const pos = mesh.geometry.attributes.position.array;
   const side = rec => { // наружная нормаль грани и направление от ребра в глубь грани
@@ -6649,12 +6649,27 @@ function cornerBallTris(c, size, segs){
 function bevelFitMax(edges){
   if(!edges.length) return Infinity;
   bevelCorners(edges);
-  const onFace = (P, n) => {
+  // лучи точки ребра бьют только по кускам не дальше max от неё (2 мм — запас
+  // луча): на модели из 60 тыс. треугольников полный перебор шёл секундами
+  const pos = mesh.geometry.attributes.position.array;
+  const near = (P, r) => {
+    const list = [];
+    for(let o=0;o<pos.length;o+=9) if(!triBoxApart(pos, o, P, r)) list.push(o/9);
+    const a = new Float32Array(list.length*9);
+    list.forEach((t, i) => a.set(pos.subarray(t*9, t*9 + 9), i*9));
+    const g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.BufferAttribute(a, 3));
+    const m = new THREE.Mesh(g, mesh.material);
+    m.matrixWorld.copy(mesh.matrixWorld);
+    return {list, m};
+  };
+  const onFace = (part, P, n) => {
+    if(!part.list.length) return false;
     raycaster.set(P.clone().addScaledVector(n, 0.02), n.clone().negate());
     raycaster.far = 0.05;
-    const h = raycaster.intersectObject(mesh)[0];
+    const h = raycaster.intersectObject(part.m)[0];
     raycaster.far = Infinity;
-    return !!h && h.faceIndex != null && triNormalAt(h.faceIndex).dot(n) > 0.99;
+    return !!h && h.faceIndex != null && triNormalAt(part.list[h.faceIndex]).dot(n) > 0.99;
   };
   let max = Infinity;
   for(const ed of edges){
@@ -6662,12 +6677,13 @@ function bevelFitMax(edges){
     if(ends) max = Math.min(max, (ed.L - 0.1) / ends + 0.05);
     for(const f of [0.2, 0.5, 0.8]){
       const M = ed.A.clone().addScaledVector(ed.e, ed.L * f);
+      const part = near(M, Math.max(0, Math.min(max, 100)) + 2);
       for(const [t, n] of [[ed.t1, ed.n1], [ed.t2, ed.n2]]){
         let lo = 0, hi = Math.min(max, 100);
-        if(onFace(M.clone().addScaledVector(t, hi), n)) continue;
+        if(onFace(part, M.clone().addScaledVector(t, hi), n)) continue;
         for(let k=0;k<16;k++){
           const mid = (lo + hi) / 2;
-          if(onFace(M.clone().addScaledVector(t, mid), n)) lo = mid; else hi = mid;
+          if(onFace(part, M.clone().addScaledVector(t, mid), n)) lo = mid; else hi = mid;
         }
         max = Math.min(max, lo);
       }
@@ -9169,10 +9185,13 @@ function showFacePalette(){
 // изломом держит форму — куб без ребра развалился бы, поэтому отказываем
 // и называем угол, из-за которого ребро формообразующее.
 const DISSOLVE_DEG = 0.5;
-function trisOnEdge(ka, kb){
+// P — точка с ключом ka, если она под рукой: ключ — округление до 0.001,
+// дальше 0.01 мм он совпасть не может, и ключи далёких не считаем
+function trisOnEdge(ka, kb, P = null){
   const pos = mesh.geometry.attributes.position.array;
   const out = [];
   for(let i=0;i<pos.length;i+=9){
+    if(P && triBoxApart(pos, i, P, 0.01)) continue;
     const k = [keyOf(pos[i],pos[i+1],pos[i+2]),
                keyOf(pos[i+3],pos[i+4],pos[i+5]),
                keyOf(pos[i+6],pos[i+7],pos[i+8])];
@@ -18691,6 +18710,16 @@ function triGrid(pos, tris){
   }
   return P => grid[(at(P.x, 0)*GN + at(P.y, 1))*GN + at(P.z, 2)];
 }
+// габарит треугольника (с позиции o) дальше r от точки хотя бы по одной оси
+// (box_apart в src/solids.rs): точное расстояние до далёких не считаем
+function triBoxApart(pos, o, P, r){
+  let a = pos[o], b = pos[o+3], c = pos[o+6], x = P.x;
+  if((a > x + r && b > x + r && c > x + r) || (a < x - r && b < x - r && c < x - r)) return true;
+  a = pos[o+1]; b = pos[o+4]; c = pos[o+7]; x = P.y;
+  if((a > x + r && b > x + r && c > x + r) || (a < x - r && b < x - r && c < x - r)) return true;
+  a = pos[o+2]; b = pos[o+5]; c = pos[o+8]; x = P.z;
+  return (a > x + r && b > x + r && c > x + r) || (a < x - r && b < x - r && c < x - r);
+}
 // грань под точкой: треугольник, содержащий точку (до 0.05 мм); с нормалью —
 // ещё и смотрящий в её сторону (точка на ребре принадлежит двум граням)
 // near — triGrid по всей сетке, когда точек много
@@ -18701,6 +18730,7 @@ function zcFaceAt(P, normal, near = null){
   const list = near && near(P), N = list ? list.length : pos.length/9;
   for(let i=0;i<N;i++){
     const t = list ? list[i] : i, o = t*9;
+    if(triBoxApart(pos, o, P, bestD + 1e-3)) continue;
     tri.set(new THREE.Vector3(pos[o],pos[o+1],pos[o+2]), new THREE.Vector3(pos[o+3],pos[o+4],pos[o+5]),
             new THREE.Vector3(pos[o+6],pos[o+7],pos[o+8]));
     if(tri.getArea() < 1e-6) continue;

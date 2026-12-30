@@ -767,6 +767,14 @@ fn closest_point(a: V3, b: V3, c: V3, p: V3) -> V3 {
     adds(adds(a, he, m * g), ge, u * g)
 }
 
+/// габарит треугольника (9 чисел) дальше r от точки хотя бы по одной оси
+pub fn box_apart(t: &[f32], p: V3, r: f64) -> bool {
+    (0..3).any(|k| {
+        let (a, b, c) = (t[k] as f64, t[k + 3] as f64, t[k + 6] as f64);
+        (a > p[k] + r && b > p[k] + r && c > p[k] + r) || (a < p[k] - r && b < p[k] - r && c < p[k] - r)
+    })
+}
+
 /// zcFaceAt(P, normal): треугольник под точкой (до 0.05 мм); -1 — нет
 pub fn face_at(mesh: &[f32], p: V3, normal: Option<V3>) -> Option<usize> {
     face_among(mesh, &mut (0..mesh.len() / 9), p, normal)
@@ -777,6 +785,10 @@ pub fn face_among(mesh: &[f32], tris: &mut dyn Iterator<Item = usize>, p: V3, no
     let mut best_d = 0.05;
     for t in tris {
         let v = |o: usize| [mesh[o] as f64, mesh[o + 1] as f64, mesh[o + 2] as f64];
+        // далёкий треугольник виден по габариту: точное расстояние не считаем
+        if box_apart(&mesh[t * 9..t * 9 + 9], p, best_d + 1e-3) {
+            continue;
+        }
         let (a, b, c) = (v(t * 9), v(t * 9 + 3), v(t * 9 + 6));
         if 0.5 * length(cross(sub(c, b), sub(a, b))) < 1e-6 {
             continue;
@@ -795,4 +807,45 @@ pub fn face_among(mesh: &[f32], tris: &mut dyn Iterator<Item = usize>, p: V3, no
         best_d = d;
     }
     best
+}
+
+#[cfg(test)]
+mod box_tests {
+    use super::*;
+    /// отсев по габариту не теряет ни одного треугольника, до которого
+    /// меньше r, и короткий луч по куску сетки видит то же, что по всей
+    #[test]
+    fn far_triangles_are_skipped_without_losing_near_ones() {
+        let mut s = 1u32;
+        let mut rnd = |a: f64| {
+            s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+            (s >> 8) as f64 / (1u32 << 24) as f64 * a
+        };
+        let mut mesh: Vec<f32> = Vec::new();
+        for _ in 0..4000 {
+            let c = [rnd(20.0), rnd(20.0), rnd(20.0)];
+            for _ in 0..3 {
+                mesh.extend(c.iter().map(|&x| (x + rnd(3.0)) as f32));
+            }
+        }
+        let probe = crate::face::Probe::new(&mesh);
+        let (mut skipped, mut hit) = (0, 0);
+        for _ in 0..1500 {
+            let p = [rnd(22.0), rnd(22.0), rnd(22.0)];
+            for t in mesh.chunks_exact(9) {
+                let v = |o: usize| [t[o] as f64, t[o + 1] as f64, t[o + 2] as f64];
+                if box_apart(t, p, 0.5) {
+                    skipped += 1;
+                    assert!(dist(closest_point(v(0), v(3), v(6), p), p) > 0.5);
+                }
+            }
+            let dir = normalize([rnd(2.0) - 1.0, rnd(2.0) - 1.0, rnd(2.0) - 1.0]);
+            let far = |h: Vec<(f64, usize)>| h.into_iter().filter(|x| x.0 <= 0.5).collect::<Vec<_>>();
+            let all = far(probe.hits(p, dir, f64::INFINITY, true));
+            hit += all.len();
+            assert_eq!(probe.hits(p, dir, 0.5, true), all);
+            assert_eq!(probe.hits_among(&mut probe.near(p, 2.0).into_iter(), p, dir, 0.5, true), all);
+        }
+        assert!(skipped > 1_000_000 && hit > 50, "{skipped} {hit}");
+    }
 }

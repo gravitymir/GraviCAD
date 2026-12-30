@@ -90,6 +90,10 @@ pub fn analyze(pts: &[V3], pos: &[f32], vert_tris: &HashMap<(i64, i64, i64), Vec
     // trisOnEdge
     let mut tr: Vec<(usize, [(i64, i64, i64); 3])> = Vec::new();
     for i in (0..pos.len() / 9 * 9).step_by(9) {
+        // ключ — округление до 0.001: дальше 0.01 мм совпасть не может
+        if crate::solids::box_apart(&pos[i..i + 9], pts[0], 0.01) {
+            continue;
+        }
         let k = [kv(at(pos, i)), kv(at(pos, i + 3)), kv(at(pos, i + 6))];
         if k.contains(&ka) && k.contains(&kb) {
             tr.push((i, k));
@@ -627,9 +631,9 @@ pub fn fit_max(edges: &mut [Ed], pos: &[f32]) -> f64 {
     }
     corners(edges);
     let probe = Probe::new(pos);
-    let on_face = |p: V3, n: V3| -> bool {
+    let on_face = |list: &[usize], p: V3, n: V3| -> bool {
         let o = adds(p, n, 0.02);
-        match probe.hits(o, neg(n), 0.05, true).first() {
+        match probe.hits_among(&mut list.iter().copied(), o, neg(n), 0.05, true).first() {
             Some(&(_, fi)) => dot(tri_normal_at(pos, fi), n) > 0.99,
             None => false,
         }
@@ -642,14 +646,16 @@ pub fn fit_max(edges: &mut [Ed], pos: &[f32]) -> f64 {
         }
         for f in [0.2, 0.5, 0.8] {
             let m = adds(ed.a, ed.e, ed.l * f);
+            // все пробы — не дальше max от точки; 2 мм — запас самого луча
+            let list = probe.near(m, max.min(100.0).max(0.0) + 2.0);
             for (t, n) in [(ed.t1, ed.n1), (ed.t2, ed.n2)] {
                 let (mut lo, mut hi) = (0.0f64, max.min(100.0));
-                if on_face(adds(m, t, hi), n) {
+                if on_face(&list, adds(m, t, hi), n) {
                     continue;
                 }
                 for _ in 0..16 {
                     let mid = (lo + hi) / 2.0;
-                    if on_face(adds(m, t, mid), n) {
+                    if on_face(&list, adds(m, t, mid), n) {
                         lo = mid;
                     } else {
                         hi = mid;
