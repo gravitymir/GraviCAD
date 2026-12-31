@@ -3147,9 +3147,9 @@ function retileFolds(pos, local){
 // (бит в бит с fix_folds в doc.rs)
 // Сначала лестница на окне вокруг загибов (foldWindow); не сняла всех —
 // прежняя по всему телу продолжает с того, что оставило окно (как fix_folds)
-function fixFolds(){
-  profT('ladder window', () => foldLadder(true));
-  if(foldKinds(mesh.geometry.attributes.position.array)[0]) profT('ladder body', () => foldLadder(false));
+function fixFolds(film = false){
+  profT('ladder window', () => foldLadder(true, film));
+  if(foldKinds(mesh.geometry.attributes.position.array)[0]) profT('ladder body', () => foldLadder(false, film));
 }
 // Журнал времени во вкладке — замер без MCP и его 120 с: zcProfLog = []
 // включает (в консоли или javascript_tool), null — выключен; записи
@@ -3170,7 +3170,7 @@ function profT(name, f){
 }
 // Проходы лестницы: local — свечи на окне (все на каждом проходе), иначе —
 // по всему телу, после шестого прохода только одиннадцатая (как fold_ladder)
-function foldLadder(local){
+function foldLadder(local, film = false){
   // каждый проход обязан убавить загибы (как fix_folds).
   // Счёт принятой свечи — счёт сетки следующего прохода (не пересчитываем)
   let got = null;
@@ -3200,6 +3200,9 @@ function foldLadder(local){
       src => { const m = weldFoldVertices(src, 0.006); if(!m) return false; setMeshFromArray(m); cleanupMesh(); return true; },
       src => { const m = collapseFoldRidges(src); if(!m) return false; setMeshFromArray(m); cleanupMesh(); return true; },
       src => { const m = refanSliverStrips(src); if(!m) return false; setMeshFromArray(m); cleanupMesh(); return true; },
+      // загиб «бантиком» — только на Rust (cut_folds), и только если плёнки
+      // не осталось (ниже)
+      src => { const m = geomRustOn() ? geomCoreRun('zc_cut_folds', src) : null; if(!m) return false; setMeshFromArray(m); cleanupMesh(); return true; },
     ];
     const win = local ? foldWindow(keep, FOLD_RINGS) : null;
     const src = win && win[1].length ? win[0] : keep, rest = win && win[1].length ? win[1] : null;
@@ -3230,6 +3233,7 @@ function foldLadder(local){
       const n = nonManifoldEdgeCount(); if(n > n0) continue;
       // свеча не вправе вывернуть треугольник (как в fold_ladder)
       const t = turnedEdgeCount(m); if(t > 0 && t > turnedEdgeCount(keep)) continue;
+      if(ci === 12 && !film && geomCoreCall('zc_has_film', m) > 0) continue;
       const v = meshVolumeOf(m);
       if(Math.abs(v - v0) <= tol){ ok = true; got = [f, o, n, v]; break; }
       } finally { if(zcProfLog) zcProfLog.push([(local ? 'w' : 'b') + pass + ' check', Math.round(performance.now() - tc)]); }
@@ -4427,7 +4431,35 @@ function bodyMove(pos, body, mats, keep, many = mats.length > 1, pin = true, ext
   let gap = null;
   if(folds1 > 0 && folds1 > foldKinds(pos)[0]){
     gap = foldGap(mesh.geometry.attributes.position.array);
+    // зеркало с копией: стенки поперёк плоскости её сдвиг не разводит —
+    // лестница ещё раз, плёнку можно оставить (бит в бит с doc.rs)
+    const was = keep && geomRustOn() && mats[0].determinant() < 0 ? mesh.geometry.attributes.position.array.slice() : null;
     fixFolds();
+    const m = mesh.geometry.attributes.position.array;
+    if(was && foldKinds(m)[0]){
+      setMeshFromArray(was);
+      fixFolds(true);
+      if(foldKinds(mesh.geometry.attributes.position.array)[0]) setMeshFromArray(m);
+    }
+    // и чистка с мелкой сваркой: обычная закрывает настоящие щели уже
+    // 0.01 мм (бит в бит с doc.rs)
+    if(keep && usedBool && geomRustOn() && foldKinds(mesh.geometry.attributes.position.array)[0]){
+      const old = mesh.geometry.attributes.position.array;
+      const torn = () => openEdgeCount() + nonManifoldEdgeCount() > 0;
+      setMeshFromArray(arr0.slice());
+      cleanupMesh();
+      let ok = !torn();
+      if(ok){
+        geomCoreGuides();
+        const f = geomCoreRun('zc_tidy_after_bool_fine', mesh.geometry.attributes.position.array);
+        if(f) setMeshFromArray(f);
+        fixFoldPairs();
+        fixFolds();
+        const q = mesh.geometry.attributes.position.array;
+        ok = !torn() && !foldKinds(q)[0] && sameVolume(vol0, meshVolumeOf(q));
+      }
+      if(!ok) setMeshFromArray(old);
+    }
   }
   // лечилки не вправе менять объём: лучше честные разрывы, чем другое тело
   if(!sameVolume(vol0, meshVolumeOf(mesh.geometry.attributes.position.array))){

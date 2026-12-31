@@ -1057,6 +1057,12 @@ pub fn unfold_flat(pos: &[f32], max_passes: usize, lock: &Lock) -> Option<Vec<f3
 
 /// `None` — сетка не изменилась. Число убранных щепок JS считает сам по длине
 pub fn tidy_slivers(before: &[f32], max_len: f64, lock: &Lock) -> Option<Vec<f32>> {
+    tidy_slivers_by(before, max_len, 0.01, lock)
+}
+
+/// то же, `weld` — длина рёбер, которые свариваются, и ширина игл, которые
+/// переворачиваются
+pub(crate) fn tidy_slivers_by(before: &[f32], max_len: f64, weld: f64, lock: &Lock) -> Option<Vec<f32>> {
     let bad0 = bad_edges(before);
     let worse = |m: &[f32]| bad_edges(m) > bad0;
     // 1) сварка микрорёбер — только бы сетка не стала хуже
@@ -1066,7 +1072,7 @@ pub fn tidy_slivers(before: &[f32], max_len: f64, lock: &Lock) -> Option<Vec<f32
     // Т-стыки после сварки с замком: точка, подтянутая к углу буквы, делит
     // длинную сторону с одной стороны, а с другой треугольник выпал — сторона
     // целая (16 мм: 12 открытых рёбер). Залечиваем — и только потом судим
-    let mut cur: Vec<f32> = match weld_tiny_edges_locked(before, 0.01, Some(lock)) {
+    let mut cur: Vec<f32> = match weld_tiny_edges_locked(before, weld, Some(lock)) {
         Some(w) => {
             let mut c = cleanup_mesh(&w).unwrap_or(w);
             if !lock.ends.is_empty() {
@@ -1083,7 +1089,7 @@ pub fn tidy_slivers(before: &[f32], max_len: f64, lock: &Lock) -> Option<Vec<f32
             if !worse(&c) {
                 c
             } else {
-                match weld_tiny_edges(before, 0.01) {
+                match weld_tiny_edges(before, weld) {
                     Some(w2) => {
                         let c2 = cleanup_mesh(&w2).unwrap_or(w2);
                         if worse(&c2) { before.to_vec() } else { c2 }
@@ -1100,7 +1106,7 @@ pub fn tidy_slivers(before: &[f32], max_len: f64, lock: &Lock) -> Option<Vec<f32
     let mut last_good = cur.clone();
     for _pass in 0..6 {
         let a = collapse_short_edges(&cur, max_len, 6, 0.02, lock);
-        let b = flip_needles(a.as_deref().unwrap_or(&cur), 0.01, 12);
+        let b = flip_needles(a.as_deref().unwrap_or(&cur), weld, 12);
         let out = match (a, b) {
             (None, None) => break,
             (_, Some(b)) => b,

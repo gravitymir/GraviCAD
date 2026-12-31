@@ -432,6 +432,110 @@ pub fn flip_folds(pos: &[f32]) -> Option<Vec<f32>> {
     if any { Some(cur) } else { None }
 }
 
+/// Загиб «бантиком»: два треугольника с общим ребром a–b лежат друг на
+/// друге, а сторона одного скрещивается со стороной другого. Переворот
+/// ребра (`flip_folds`) такую пару не берёт: новые треугольники снова легли
+/// бы навстречу. Так выходит стык копии с телом грань к грани на наклонной
+/// плоскости: булева снимает двойную стенку, а у края остаётся клочок
+/// (зеркало plate --wide 67700013 — 4 загиба и 113 с попыток). В точку
+/// скрещения ставится вершина, сдвоенный кусок уходит, соседи через обе
+/// стороны режутся в ней же. Точка — на сетке 0.001, не вышло — без
+/// округления. До четырёх проходов; `None` — нечего
+pub fn cut_folds(pos: &[f32]) -> Option<Vec<f32>> {
+    let mut cur = pos.to_vec();
+    let mut any = false;
+    for _ in 0..4 {
+        let n_t = cur.len() / 9;
+        let marks = fold_tris(&cur);
+        let (tt, p) = vert_ids(&cur);
+        let half = crate::cracks::Half::new(n_t * 3, p.len(), |c| tt[c / 3][c % 3]);
+        let sub = |a: V3, b: V3| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+        let dt = |a: V3, b: V3| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        let cr = |a: V3, b: V3, c: V3| -> V3 {
+            let (u, v) = (sub(b, a), sub(c, a));
+            [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]]
+        };
+        // где отрезки ближе всего; None — не скрещиваются или разошлись
+        let meet = |a: V3, b: V3, c: V3, d: V3| -> Option<V3> {
+            let (u, v, w) = (sub(b, a), sub(d, c), sub(a, c));
+            let (uu, uv, vv, uw, vw) = (dt(u, u), dt(u, v), dt(v, v), dt(u, w), dt(v, w));
+            let det = uu * vv - uv * uv;
+            if !(det > 1e-9 * uu * vv) {
+                return None;
+            }
+            let (s, t) = ((uv * vw - vv * uw) / det, (uu * vw - uv * uw) / det);
+            if !(s > 0.0 && s < 1.0 && t > 0.0 && t < 1.0) {
+                return None;
+            }
+            let g = [0, 1, 2].map(|i| (a[i] + u[i] * s, c[i] + v[i] * t));
+            if g.iter().map(|(x, y)| (x - y) * (x - y)).sum::<f64>() > CUT_GAP * CUT_GAP {
+                return None;
+            }
+            Some(g.map(|(x, y)| (x + y) / 2.0))
+        };
+        let mut used = vec![false; n_t];
+        let mut add: Vec<[V3; 3]> = Vec::new();
+        for t in 0..n_t {
+            if !marks[t] || used[t] {
+                continue;
+            }
+            'edges: for e in 0..3 {
+                let (a, b, r1) = (tt[t][e], tt[t][(e + 1) % 3], tt[t][(e + 2) % 3]);
+                let Some(u) = half.get(b, a) else { continue };
+                if u == t || !marks[u] || used[u] {
+                    continue;
+                }
+                let Some(&r2) = tt[u].iter().find(|&&k| k != a && k != b) else { continue };
+                let (nt, nu) = (cr(p[a], p[b], p[r1]), cr(p[b], p[a], p[r2]));
+                if r1 == r2 || !(dt(nt, nu) < 0.0) {
+                    continue;
+                }
+                // (стороны t и u) → соседи через них и что останется от пары
+                for (s1, s2) in [((b, r1), (a, r2)), ((a, r1), (b, r2))] {
+                    let Some(x) = meet(p[s1.0], p[s1.1], p[s2.0], p[s2.1]) else { continue };
+                    let nb = |s: (usize, usize), own: usize| half.get(s.0, s.1).into_iter().chain(half.get(s.1, s.0)).find(|&w| w != own);
+                    let (Some(w1), Some(w2)) = (nb(s1, t), nb(s2, u)) else { continue };
+                    if w1 == w2 || [w1, w2].iter().any(|&w| w == t || w == u || used[w]) {
+                        continue;
+                    }
+                    // треугольник, у которого угол k заменён на точку x
+                    let put = |w: usize, k: usize, x: V3| tt[w].map(|i| if i == k { x } else { p[i] });
+                    let grid = x.map(|c| ((c * 1000.0).round() / 1000.0) as f32 as f64);
+                    for x in [grid, x.map(|c| c as f32 as f64)] {
+                        let new = [(t, put(t, s1.0, x)), (u, put(u, s2.0, x)), (w1, put(w1, s1.0, x)), (w1, put(w1, s1.1, x)), (w2, put(w2, s2.0, x)), (w2, put(w2, s2.1, x))];
+                        let ok = new.iter().all(|(w, q)| {
+                            let (n, m) = (cr(q[0], q[1], q[2]), cr(p[tt[*w][0]], p[tt[*w][1]], p[tt[*w][2]]));
+                            dt(n, n) > 1e-12 && dt(n, m) > 0.0
+                        });
+                        if ok {
+                            for w in [t, u, w1, w2] {
+                                used[w] = true;
+                            }
+                            add.extend(new.iter().map(|(_, q)| *q));
+                            break 'edges;
+                        }
+                    }
+                }
+            }
+        }
+        if add.is_empty() {
+            break;
+        }
+        let mut out = Vec::with_capacity(cur.len() + add.len() * 9);
+        for t in (0..n_t).filter(|&t| !used[t]) {
+            out.extend_from_slice(&cur[t * 9..t * 9 + 9]);
+        }
+        for &q in add.iter().flatten() {
+            emit(&mut out, q);
+        }
+        cur = out;
+        any = true;
+    }
+    if any { Some(cur) } else { None }
+}
+/// стороны «бантика» дальше друг от друга — не скрещиваются, мм
+const CUT_GAP: f64 = 0.005;
+
 /// `foldGap(pos)`: вектор щели первого загиба. Две копии тела, легшие
 /// гранями ближе 0.01 мм друг к другу, булева отдаёт тонкой воздушной щелью,
 /// и ступенька с мостиком между уровнями смотрят навстречу — загиб по
@@ -1209,12 +1313,23 @@ pub fn bevel_finish(arr: &[f32], prot: &Protect, lock: &Lock) -> Vec<f32> {
 /// проход сдвигал объём на 2–26 мм³, следующие — только дальше; три прохода
 /// из четырёх шли в откат впустую (4–6 с на сервере, 8–10 с во вкладке)
 pub fn tidy_after_bool(pos: &[f32], lock: &Lock) -> Option<Vec<f32>> {
+    tidy_after(pos, 0.01, lock)
+}
+
+/// То же с мелкой сваркой, 0.003 мм: обычная закрывала настоящую щель 9 мкм —
+/// её торцевая стенка схлопывалась, и пол с потолком сходились клином
+/// (копия final --wide 8090000000002, загиб, которого не брала лестница)
+pub fn tidy_after_bool_fine(pos: &[f32], lock: &Lock) -> Option<Vec<f32>> {
+    tidy_after(pos, 0.003, lock)
+}
+
+fn tidy_after(pos: &[f32], weld: f64, lock: &Lock) -> Option<Vec<f32>> {
     let (o0, n0, f0, v0) = (open_edge_count(pos), non_manifold_edge_count(pos), folded_edge_count(pos), volume(pos));
     let tol = if 0.05 > v0.abs() * 1e-6 { 0.05 } else { v0.abs() * 1e-6 };
     let mut cur = pos.to_vec();
     for _ in 0..4 {
         let n = cur.len();
-        if let Some(t) = tidy_slivers(&cur, 0.05, lock) {
+        if let Some(t) = crate::slivers::tidy_slivers_by(&cur, 0.05, weld, lock) {
             cur = t;
         }
         if cur.len() == n {

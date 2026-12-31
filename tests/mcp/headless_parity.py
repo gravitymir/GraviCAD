@@ -1211,6 +1211,16 @@ CHAINS = [
      ('extrude_face', {'point': [10, 10, 20], 'normal': [0, 0, 1], 'distance': -5}),
      ('edit_step', {'index': 1, 'args': {'distance': -25}}),
      ('edit_step', {'index': 1, 'args': {'distance': -5}})],
+    # загибы «бантиком» у стыка грань к грани на наклоне; --wide plate 67700013
+    [('import_3mf', {'path': 'tests/fixtures/bench_plate.3mf'}),
+     ('pattern_body', {'axis_point': [9.0602, 67.9357, 0.0], 'axis': [0, 0, 1], 'count': 2, 'angle': 360}),
+     ('pattern_body', {'axis_point': [12.857, 190.5242, 9.2766], 'axis': [0, 1, 0], 'count': 5, 'angle': 150}),
+     ('mirror_body', {'plane_point': [2.1451, 56.9995, 17.2751], 'plane_normal': [0, 1, 0], 'mode': 'join'})],
+    # настоящая щель 9 мкм в теле: чистка с мелкой сваркой; --wide final 8090000000002
+    [('import_3mf', {'path': 'tests/fixtures/bench_final.3mf'}),
+     ('mirror_body', {'plane_point': [25.3703, 232.0256, 25.1], 'plane_normal': [0, 0, -1], 'mode': 'join'}),
+     ('transform_body', {'rotate': {'axis': [0, 0, 1], 'angle': 30}}),
+     ('transform_body', {'move': [-0.67, 0.62, -2.48], 'copies': 1})],
     # добавка в короткой шейке: торец веером, вывернутая диагональ; --wide pyramid 76000000
     [('new_shape', {'shape': 'pyramid', 'size': 40}),
      ('mirror_body', {'plane_point': [21.5794, 19.7255, 36.8411], 'plane_normal': [0, 0, 1], 'mode': 'join'}),

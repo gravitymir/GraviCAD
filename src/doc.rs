@@ -2247,7 +2247,32 @@ fn apply_body_transform(d: &mut Doc, tris: Option<Vec<usize>>, mats: &[crate::xf
     d.fold_gap0 = None;
     if folds1 > 0 && folds1 > zc_core::fold_kinds(&pos).0 {
         d.fold_gap0 = zc_core::fold_gap(&d.mesh);
+        // зеркало с копией: стенки, легшие друг на друга поперёк плоскости,
+        // её сдвиг не разводит (plate --wide 67700013: 172 с попыток
+        // впустую) — лестница ещё раз, и плёнку между ними можно оставить
+        let was = if keep && crate::xform::det(&mats[0]) < 0.0 { Some(d.mesh.clone()) } else { None };
         fix_folds(d);
+        if let Some(was) = was.filter(|_| zc_core::fold_kinds(&d.mesh).0 > 0) {
+            let m = std::mem::replace(&mut d.mesh, was);
+            fix_folds_film(d, true);
+            if zc_core::fold_kinds(&d.mesh).0 > 0 {
+                d.mesh = m;
+            }
+        }
+        // и чистка с мелкой сваркой: обычная закрывает настоящие щели уже
+        // 0.01 мм (копия final --wide 8090000000002)
+        if keep && used_bool && zc_core::fold_kinds(&d.mesh).0 > 0 {
+            let c = zc_core::cleanup_mesh(&arr).unwrap_or_else(|| arr.clone());
+            if tears(&c) == 0 {
+                let mut f = zc_core::tidy_after_bool_fine(&c, &lock).unwrap_or(c);
+                fix_fold_pairs(&mut f);
+                let m = std::mem::replace(&mut d.mesh, f);
+                fix_folds(d);
+                if tears(&d.mesh) > 0 || zc_core::fold_kinds(&d.mesh).0 > 0 || !same_volume(mesh_volume(&arr), mesh_volume(&d.mesh)) {
+                    d.mesh = m;
+                }
+            }
+        }
     }
     // лечилки не вправе менять объём: shelf --wide теряла большую часть тела,
     // а сетка без дыр сходила за целую. Лучше честные разрывы (их видит
@@ -2935,14 +2960,18 @@ fn tidy_after_edit(d: &mut Doc) {
 /// начала шла той же дорогой, что окно (26 → 22 → … → 11), и во вкладке
 /// стоила 53 с впустую; продолжение в тупике — один проход
 fn fix_folds(d: &mut Doc) {
-    fold_ladder(d, true);
+    fix_folds_film(d, false);
+}
+fn fix_folds_film(d: &mut Doc, film: bool) {
+    fold_ladder(d, true, film);
     if zc_core::fold_kinds(&d.mesh).0 > 0 {
-        fold_ladder(d, false);
+        fold_ladder(d, false, film);
     }
 }
 /// Проходы лестницы: local — свечи на окне (все свечи на каждом проходе),
 /// иначе — по всему телу, как до окна
-fn fold_ladder(d: &mut Doc, local: bool) {
+/// `film` — тринадцатой свече можно оставить плёнку
+fn fold_ladder(d: &mut Doc, local: bool, film: bool) {
     // каждый проход обязан убавить загибы (заход 70: на зеркале
     // final --seed 16 --first 11 три прохода давали 15 → 8 → 6 → 3, а
     // последние три снимает только восьмая свеча на четвёртом)
@@ -2967,7 +2996,7 @@ fn fold_ladder(d: &mut Doc, local: bool) {
         // свечи по одной, до первой годной (как cands в fixFolds): следующие
         // не считаются — раньше считались все, и годная шестая всё равно
         // ждала седьмую
-        let cands: [fn(&[f32]) -> Option<Vec<f32>>; 12] = [
+        let cands: [fn(&[f32]) -> Option<Vec<f32>>; 13] = [
             |m| zc_core::flip_folds(m),
             |m| zc_core::repair_fold_pairs(m, 4).ok().map(|r| zc_core::cleanup_mesh(&r).unwrap_or(r)),
             |m| zc_core::heal_coplanar_overlaps(m).map(|r| zc_core::cleanup_mesh(&r).unwrap_or(r)),
@@ -2997,6 +3026,11 @@ fn fold_ladder(d: &mut Doc, local: bool) {
             // двенадцатая: разрезка полосы игл вдоль острого ребра (зеркало с
             // Join на FINAL, final --seed 37 --first 19)
             |m| zc_core::refan_sliver_strips(m).map(|r| zc_core::cleanup_mesh(&r).unwrap_or(r)),
+            // тринадцатая: загиб «бантиком» у стыка копии с телом грань к
+            // грани (копия final --wide 65300000). Только если плёнки между
+            // стенками не осталось (ниже): её снимает повтор со сдвигом, а
+            // без загибов он не запустился бы (join_tail)
+            |m| zc_core::cut_folds(m).map(|r| zc_core::cleanup_mesh(&r).unwrap_or(r)),
         ];
         let win = if local { zc_core::fold_window(&d.mesh, FOLD_RINGS) } else { None };
         let (src, rest): (&[f32], &[f32]) = match &win {
@@ -3040,6 +3074,9 @@ fn fold_ladder(d: &mut Doc, local: bool) {
             // дал 105 разрывов (bracket --wide 30900017)
             let t = zc_core::turned_edge_count(&m);
             if t > 0 && t > zc_core::turned_edge_count(&d.mesh) {
+                continue;
+            }
+            if ci == 12 && !film && zc_core::has_film(&m) {
                 continue;
             }
             let v = mesh_volume(&m);
@@ -7489,6 +7526,40 @@ mod tests {
             transform_body(&mut d, &Json::parse(args).unwrap()).unwrap();
             assert_eq!(zc_core::fold_kinds(&d.mesh).0, 0, "{args}");
             assert_eq!((zc_core::open_edge_count(&d.mesh), zc_core::non_manifold_edge_count(&d.mesh)), (0, 0), "{args}");
+        }
+    }
+    #[test]
+    fn a_mirror_cuts_the_crossed_folds_on_a_slope() {
+        // стенки копии легли на наклонные стенки тела, и у краёв стыка
+        // остались загибы «бантиком» (plate --wide 67700013, на dell)
+        let path = format!("{}/tests/fixtures/bench_plate.3mf", env!("CARGO_MANIFEST_DIR")).replace('\\', "/");
+        let mut d = Doc::empty(0);
+        import_3mf(&mut d, &Json::parse(&format!(r#"{{"path":"{}"}}"#, path)).unwrap()).unwrap();
+        for (t, a) in [
+            ("pattern_body", r#"{"axis_point": [9.0602, 67.9357, 0.0], "axis": [0, 0, 1], "count": 2, "angle": 360}"#),
+            ("pattern_body", r#"{"axis_point": [12.857, 190.5242, 9.2766], "axis": [0, 1, 0], "count": 5, "angle": 150}"#),
+            ("mirror_body", r#"{"plane_point": [2.1451, 56.9995, 17.2751], "plane_normal": [0, 1, 0], "mode": "join"}"#),
+        ] {
+            exec(&mut d, t, &Json::parse(a).unwrap()).unwrap();
+            assert_eq!((tears(&d.mesh), zc_core::fold_kinds(&d.mesh).0), (0, 0), "{t}");
+        }
+        let v = mesh_volume(&d.mesh);
+        assert!((v - 31935.8).abs() < 0.5, "{v}");
+    }
+    #[test]
+    fn a_copy_keeps_a_real_thin_slit() {
+        // в теле щель высотой 9 мкм; чистка схлопывала её торец, и пол с
+        // потолком сходились клином — загиб (final --wide 8090000000002, на dell)
+        let path = format!("{}/tests/fixtures/bench_final.3mf", env!("CARGO_MANIFEST_DIR")).replace('\\', "/");
+        let mut d = Doc::empty(0);
+        import_3mf(&mut d, &Json::parse(&format!(r#"{{"path":"{}"}}"#, path)).unwrap()).unwrap();
+        for (t, a) in [
+            ("mirror_body", r#"{"plane_point": [25.3703, 232.0256, 25.1], "plane_normal": [0, 0, -1], "mode": "join"}"#),
+            ("transform_body", r#"{"rotate": {"axis": [0, 0, 1], "angle": 30}}"#),
+            ("transform_body", r#"{"move": [-0.67, 0.62, -2.48], "copies": 1}"#),
+        ] {
+            exec(&mut d, t, &Json::parse(a).unwrap()).unwrap();
+            assert_eq!((tears(&d.mesh), zc_core::fold_kinds(&d.mesh).0), (0, 0), "{t}");
         }
     }
     #[test]
