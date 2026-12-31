@@ -1221,6 +1221,10 @@ CHAINS = [
      ('mirror_body', {'plane_point': [25.3703, 232.0256, 25.1], 'plane_normal': [0, 0, -1], 'mode': 'join'}),
      ('transform_body', {'rotate': {'axis': [0, 0, 1], 'angle': 30}}),
      ('transform_body', {'move': [-0.67, 0.62, -2.48], 'copies': 1})],
+    # зеркало: сдвиг плоскости раньше соединения заново; --wide final 8070000000006
+    [('import_3mf', {'path': 'tests/fixtures/bench_final.3mf'}),
+     ('add_hole', {'point': [1.0478, 41.9522, 68.0522], 'normal': [-0.7071, -0.7071, 0.0], 'diameter': 5.7, 'depth': 4.8}),
+     ('mirror_body', {'plane_point': [88.8384, 119.6243, 1.2363], 'plane_normal': [0.866, -0.5, 0.0004], 'mode': 'join'})],
     # добавка в короткой шейке: торец веером, вывернутая диагональ; --wide pyramid 76000000
     [('new_shape', {'shape': 'pyramid', 'size': 40}),
      ('mirror_body', {'plane_point': [21.5794, 19.7255, 36.8411], 'plane_normal': [0, 0, 1], 'mode': 'join'}),

@@ -4428,9 +4428,19 @@ function bodyMove(pos, body, mats, keep, many = mats.length > 1, pin = true, ext
   // выдавливания (бит в бит с applyBodyTransform в doc.rs)
   // («до» — по снимку и только если после они вообще есть)
   const folds1 = foldKinds(mesh.geometry.attributes.position.array)[0];
-  let gap = null;
-  if(folds1 > 0 && folds1 > foldKinds(pos)[0]){
+  let gap = null, joined = false, tried = false;
+  const worse = folds1 > 0 && folds1 > foldKinds(pos)[0];
+  if(worse){
     gap = foldGap(mesh.geometry.attributes.position.array);
+    // зеркало порвано, и загибов десятки: лестница такое не собирает —
+    // сначала соединение без округления (бит в бит с doc.rs)
+    if(join === 'torn' && keep && usedBool && !many && folds1 > JOIN_GRID_FOLDS && geomRustOn() && openEdgeCount() + nonManifoldEdgeCount() > 0){
+      joined = joinTail(pos, body, mats, many);
+      tried = !joined;
+      if(joined){ usedBool = 'boolmesh'; gap = null; }
+    }
+  }
+  if(worse && !joined){
     // зеркало с копией: стенки поперёк плоскости её сдвиг не разводит —
     // лестница ещё раз, плёнку можно оставить (бит в бит с doc.rs)
     const was = keep && geomRustOn() && mats[0].determinant() < 0 ? mesh.geometry.attributes.position.array.slice() : null;
@@ -4462,7 +4472,7 @@ function bodyMove(pos, body, mats, keep, many = mats.length > 1, pin = true, ext
     }
   }
   // лечилки не вправе менять объём: лучше честные разрывы, чем другое тело
-  if(!sameVolume(vol0, meshVolumeOf(mesh.geometry.attributes.position.array))){
+  if(!joined && !sameVolume(vol0, meshVolumeOf(mesh.geometry.attributes.position.array))){
     setMeshFromArray(arr0);
     gap = null;
   }
@@ -4476,9 +4486,9 @@ function bodyMove(pos, body, mats, keep, many = mats.length > 1, pin = true, ext
   }
   // перенос или зеркало с копией так и остались с дефектами — соединить без
   // промежуточного округления, как массив (бит в бит с doc.rs)
-  if(join && keep && usedBool && joinTail(pos, body, mats, many)){ usedBool = 'boolmesh'; gap = null; }
+  if(join === true && keep && usedBool && joinTail(pos, body, mats, many)){ usedBool = 'boolmesh'; gap = null; }
   profMark('folds');
-  return {arr: mesh.geometry.attributes.position.array, engine: usedBool || '', gap};
+  return {arr: mesh.geometry.attributes.position.array, engine: usedBool || '', gap, tried};
 }
 // bodyMove с повторами: retry {kind: 'mirror', P, n} — сдвиги плоскости
 // (mirror_body в doc.rs), {kind: 'slit', d} — сдвиги копии на щель
@@ -4489,7 +4499,8 @@ function bodyMoveBest(pos, body, mats, keep, many, retry){
   const bad = () => openEdgeCount() + nonManifoldEdgeCount();
   const folds = () => foldKinds(mesh.geometry.attributes.position.array)[0];
   const slit = !!retry && retry.kind === 'slit';
-  const r0 = bodyMove(pos, body, mats, keep, many, true, many, !slit);
+  const mir = !!retry && retry.kind === 'mirror';
+  const r0 = bodyMove(pos, body, mats, keep, many, true, many, mir ? 'torn' : !slit);
   const f1 = folds(), take = (r, m, f, b) => ({arr: r.arr.slice(), engine: r.engine, mats: m, f, b});
   if(zcProfLog) zcProfLog.push(['-> folds ' + f1 + ' holes ' + bad(), 0]);
   if(!retry) return take(r0, mats, f1, 0);
@@ -4502,16 +4513,36 @@ function bodyMoveBest(pos, body, mats, keep, many, retry){
     // стороны), и объединение повторяется. Берётся, только если загибов
     // меньше, а дыр не больше (бит в бит с mirror_body в doc.rs)
     // из потока приходят простые числа, не векторы
-    const P = retry.P, n = new THREE.Vector3(retry.n.x, retry.n.y, retry.n.z), f0 = f1 > 0 ? foldKinds(pos)[0] : 0, bad1 = best.b;
-    if(!(f1 > f0)) return best;
-    for(const sg of [1, -1]){
+    const P = retry.P, n = new THREE.Vector3(retry.n.x, retry.n.y, retry.n.z), f0 = f1 > 0 ? foldKinds(pos)[0] : 0;
+    // соединение заново (joinTail) для готового ответа — тело то же, что в
+    // bodyMove: утопленные друг в друга одним целым
+    const tail = b => {
+      if(!b.engine || b.f + b.b === 0) return b;
+      setMeshFromArray(b.arr);
+      const u = body.length === pos.length / 9 && bodyMoveOne.pos === pos ? bodyMoveOne.one : null;
+      if(!joinTail(u || pos, u ? Array.from({length: u.length / 9}, (_, i) => i) : body, b.mats)) return b;
+      return take({arr: mesh.geometry.attributes.position.array, engine: 'boolmesh'}, b.mats, folds(), bad());
+    };
+    // сначала сдвиги без соединения заново: безупречное тело выходит за
+    // секунды (бит в бит с doc.rs)
+    const sides = [];
+    if(f1 > f0) for(const sg of [1, -1]){
       const m = [mirrorMatrix(new THREE.Vector3(P.x + sg * 0.001 * n.x, P.y + sg * 0.001 * n.y, P.z + sg * 0.001 * n.z), n)];
       let r;
-      try { r = bodyMove(pos, body, m, true); } catch(e){ continue; }
-      const f2 = folds(), b2 = bad();
-      if(f2 < best.f && b2 <= bad1){
-        best = take(r, m, f2, b2);
-        if(!f2) break;   // вторую сторону не считаем
+      try { r = bodyMove(pos, body, m, true, undefined, undefined, undefined, false); } catch(e){ continue; }
+      const c = take(r, m, folds(), bad());
+      const film = a => geomRustOn() && geomCoreCall('zc_has_film', a) > 0;
+      if(!c.f && !c.b && (!film(c.arr) || film(pos))) return c;
+      sides.push(c);
+    }
+    if(!r0.tried) best = tail(best);
+    if(!(best.f > f0)) return best;
+    const bad1 = best.b;
+    for(const s of sides){
+      const c = tail(s);
+      if(c.f < best.f && c.b <= bad1){
+        best = c;
+        if(!c.f) break;   // вторую сторону не считаем
       }
     }
     // загибы остались — половины чинятся до и после булевой, грани на
