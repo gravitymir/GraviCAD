@@ -53,6 +53,8 @@ pub use retile::{retile_folds, retile_folds_local};
 mod slivers;
 mod inspect;
 pub use inspect::{inspect, InspectOpts};
+mod step;
+pub use step::{step_solid, StepStat};
 mod text;
 pub use text::text_carve;
 pub use slivers::{collapse_short_edges, flip_fold_needles, flip_needles, retile_flat, tidy_slivers, weld_tiny_edges, Lock};
@@ -1377,6 +1379,16 @@ mod ffi {
     pub extern "C" fn zc_inspect(min_wall: f64, overhang: f64, bx: f64, by: f64, bz: f64) -> usize {
         let o = super::InspectOpts { min_wall, max_overhang_deg: overhang, bed: if bx > 0.0 { Some([bx, by, bz]) } else { None } };
         let s = IN.with(|b| super::inspect(&b.borrow(), &o));
+        TEXT.with(|t| {
+            let mut t = t.borrow_mut();
+            *t = s.into_bytes();
+            t.len()
+        })
+    }
+    // тело для STEP (step.rs) текстом в TEXT; 0 — писать гранёный вид
+    #[unsafe(no_mangle)]
+    pub extern "C" fn zc_step_solid() -> usize {
+        let s = IN.with(|b| super::step_solid(&b.borrow())).map(|r| r.0).unwrap_or_default();
         TEXT.with(|t| {
             let mut t = t.borrow_mut();
             *t = s.into_bytes();

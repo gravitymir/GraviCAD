@@ -196,7 +196,7 @@ Open a 3MF file, replacing the current model (undo brings it back). A 3MF writte
 
 ### `save_file`
 
-Save the model to a file — the same as the File menu. format: zcad (the GraviCAD project: mesh, lines, names — opens back with Open project), stl (printing), 3mf (printing; also carries the project inside and opens back with import_3mf), glb (three.js), obj, step (faceted AP214 solid; needs a closed mesh). The server writes it to its exports folder and returns the path, size and whether the mesh is printable.
+Save the model to a file — the same as the File menu. format: zcad (the GraviCAD project: mesh, lines, names — opens back with Open project), stl (printing), 3mf (printing; also carries the project inside and opens back with import_3mf), glb (three.js), obj, step (AP214 solid for CAD: whole flat faces, exact cylinders and cones where the mesh is round; needs a closed mesh). The server writes it to its exports folder and returns the path, size and whether the mesh is printable.
 
 | параметр | тип | нужен | описание |
 |---|---|---|---|

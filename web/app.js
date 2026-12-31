@@ -13807,10 +13807,20 @@ async function open3MFFile(buf, name){
   catch(err){ alert('Cannot open 3MF: ' + err.message); }
 }
 
-// --- STEP AP214, гранёное тело (FACETED_BREP): каждый треугольник — плоская
-// грань. Точных цилиндров нет — для них нужно B-rep ядро (OCCT/truck) ---
+// --- STEP AP214. Тело пишет ядро на Rust (core/src/step.rs, тот же код, что
+// у сервера): цельные плоские грани, цилиндры и конусы (ADVANCED_BREP). Без
+// ядра или если тело не разобралось — гранёное (FACETED_BREP): каждый
+// треугольник — плоская грань ---
+function stepSolidText(){
+  if(!geomRustOn()) return '';
+  try{
+    const n = geomCoreCall('zc_step_solid', mesh.geometry.attributes.position.array);
+    const X = geomCore.exports;
+    return n ? new TextDecoder().decode(new Uint8Array(X.memory.buffer, X.zc_text(), n).slice()) : '';
+  }catch(err){ geomCoreTrap(err); return ''; }
+}
 function buildSTEP(){
-  const {verts, tris} = indexedMesh();
+  const solid = stepSolidText();
   const num = v => { let t = (+v.toFixed(6)).toString(); if(!/[.eE]/.test(t)) t += '.'; return t; };
   const esc = t => t.replace(/'/g, "''");
   const nm = esc(projectName);
@@ -13829,29 +13839,32 @@ function buildSTEP(){
   const uLen = add("(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))");
   const uAng = add("(NAMED_UNIT(*)PLANE_ANGLE_UNIT()SI_UNIT($,.RADIAN.))");
   const uSol = add("(NAMED_UNIT(*)SI_UNIT($,.STERADIAN.)SOLID_ANGLE_UNIT())");
-  const unc = add("UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(1.E-05),#" + uLen + ",'distance_accuracy_value','confusion accuracy')");
+  const unc = add("UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(" + (solid ? '1.E-03' : '1.E-05') + "),#" + uLen + ",'distance_accuracy_value','confusion accuracy')");
   const ctx = add("(GEOMETRIC_REPRESENTATION_CONTEXT(3)GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#" + unc +
     "))GLOBAL_UNIT_ASSIGNED_CONTEXT((#" + uLen + ",#" + uAng + ",#" + uSol + "))REPRESENTATION_CONTEXT('Context #1','3D Context with UNIT and UNCERTAINTY'))");
   const o = add("CARTESIAN_POINT('',(0.,0.,0.))");
   const dz = add("DIRECTION('',(0.,0.,1.))");
   const dx = add("DIRECTION('',(1.,0.,0.))");
   const ax = add("AXIS2_PLACEMENT_3D('',#" + o + ",#" + dz + ",#" + dx + ")");
-  const pts = verts.map(v => add("CARTESIAN_POINT('',(" + num(v[0]) + "," + num(v[1]) + "," + num(v[2]) + "))"));
-  const faces = tris.map(t => {
-    const loop = add("POLY_LOOP('',(#" + pts[t[0]] + ",#" + pts[t[1]] + ",#" + pts[t[2]] + "))");
-    const bound = add("FACE_OUTER_BOUND('',#" + loop + ",.T.)");
-    return add("FACE('',(#" + bound + "))");
-  });
-  const shell = add("CLOSED_SHELL('',(" + faces.map(f => '#' + f).join(',') + "))");
-  const brep = add("FACETED_BREP('" + nm + "',#" + shell + ")");
-  const rep = add("FACETED_BREP_SHAPE_REPRESENTATION('" + nm + "',(#" + brep + ",#" + ax + "),#" + ctx + ")");
-  add("SHAPE_DEFINITION_REPRESENTATION(#" + pds + ",#" + rep + ")");
+  if(!solid){
+    const {verts, tris} = indexedMesh();
+    const pts = verts.map(v => add("CARTESIAN_POINT('',(" + num(v[0]) + "," + num(v[1]) + "," + num(v[2]) + "))"));
+    const faces = tris.map(t => {
+      const loop = add("POLY_LOOP('',(#" + pts[t[0]] + ",#" + pts[t[1]] + ",#" + pts[t[2]] + "))");
+      const bound = add("FACE_OUTER_BOUND('',#" + loop + ",.T.)");
+      return add("FACE('',(#" + bound + "))");
+    });
+    const shell = add("CLOSED_SHELL('',(" + faces.map(f => '#' + f).join(',') + "))");
+    const brep = add("FACETED_BREP('" + nm + "',#" + shell + ")");
+    const rep = add("FACETED_BREP_SHAPE_REPRESENTATION('" + nm + "',(#" + brep + ",#" + ax + "),#" + ctx + ")");
+    add("SHAPE_DEFINITION_REPRESENTATION(#" + pds + ",#" + rep + ")");
+  }
   const stamp = new Date().toISOString().slice(0, 19);
   return ['ISO-10303-21;', 'HEADER;',
-    "FILE_DESCRIPTION(('GraviCAD faceted solid'),'2;1');",
+    "FILE_DESCRIPTION(('GraviCAD " + (solid ? '' : 'faceted ') + "solid'),'2;1');",
     "FILE_NAME('" + nm + ".step','" + stamp + "',(''),(''),'GraviCAD " + esc(String(window.ZC_BUILD)) + "','GraviCAD','');",
     "FILE_SCHEMA(('AUTOMOTIVE_DESIGN { 1 0 10303 214 1 1 1 1 }'));",
-    'ENDSEC;', 'DATA;', ...L, 'ENDSEC;', 'END-ISO-10303-21;', ''].join('\n');
+    'ENDSEC;', 'DATA;', ...L, ...(solid ? [solid.trimEnd().split('%N').join(nm)] : []), 'ENDSEC;', 'END-ISO-10303-21;', ''].join('\n');
 }
 // Все форматы, в которые программа пишет, — одним списком: кнопки Export и
 // окно Ctrl+Shift+S берут его отсюда
@@ -13859,7 +13872,7 @@ const SAVE_FORMATS = [
   {kind: 'zcad', ext: '.zcad', mime: 'application/json', desc: 'GraviCAD project (.zcad)'},
   {kind: '3mf', ext: '.3mf', mime: 'model/3mf', desc: '3MF — slicers, with colours and the project inside'},
   {kind: 'stl', ext: '.stl', mime: 'model/stl', desc: 'STL — binary, millimetres'},
-  {kind: 'step', ext: '.step', mime: 'application/step', desc: 'STEP — faceted solid'},
+  {kind: 'step', ext: '.step', mime: 'application/step', desc: 'STEP — solid for CAD'},
   {kind: 'obj', ext: '.obj', mime: 'text/plain', desc: 'OBJ — Wavefront'},
   {kind: 'glb', ext: '.glb', mime: 'model/gltf-binary', desc: 'GLB — glTF 2.0'},
 ];
@@ -13876,7 +13889,7 @@ function exportBlob(kind){
     catch(err){ warnTip('GLB: ' + err.message); return null; }
   }
   if(kind === 'step'){
-    // гранёный STEP описывает ТВЁРДОЕ тело: с дырой в оболочке он был бы
+    // STEP описывает ТВЁРДОЕ тело: с дырой в оболочке он был бы
     // некорректным файлом, а не «почти» моделью
     if(countBoundaryEdges() !== 0){
       alert('STEP needs a closed solid. The model has holes — close them (F) and export again.');
@@ -19842,7 +19855,7 @@ const ZC_COMMANDS = {
       else if(fmt === 'glb') buf = exportGLB();
       else if(fmt === 'obj') buf = enc(buildOBJ());
       else if(fmt === 'step'){
-        // гранёный STEP описывает твёрдое тело: с дырой файл был бы неверным
+        // STEP описывает твёрдое тело: с дырой файл был бы неверным
         if(countBoundaryEdges() !== 0) throw new Error('STEP needs a closed solid — the model has open edges');
         buf = enc(buildSTEP());
       } else throw new Error('format must be zcad, stl, 3mf, glb, obj or step');

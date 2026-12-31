@@ -923,6 +923,22 @@ CHAINS = [
      ('new_shape', {'shape': 'sphere', 'size': 30}),   # имена деталей новую форму не переживают
      ('name_part', {'name': 'hood', 'point': [15, 15, 30]}),     # в списке только 'hood'
      ('get_state', {}), ('get_history', {})],
+    # STEP с точными поверхностями: отверстие с зенковкой, фаска, наклон тела,
+    # шар, гравировка — файлы байт в байт (core/src/step.rs в обеих сборках)
+    [('open_project', {'path': 'parity_clean.zcad'}),
+     ('new_shape', {'shape': 'cube', 'size': 40}),
+     ('add_hole', {'point': [20, 20, 40], 'diameter': 8, 'through': True}),
+     ('save_file', {'format': 'step', 'name': "parity_step_hole"}),
+     ('bevel_edges', {'points': [[20, 0, 40]], 'size': 3, 'segments': 8}),
+     ('add_frustum', {'from': [20, 20, 36], 'to': [20, 20, 41], 'r1': 4, 'r2': 9, 'segments': 48, 'operation': 'cut'}),
+     ('save_file', {'format': 'step', 'name': 'parity_step_cone'}),
+     ('add_text', {'text': 'AB', 'center': [20, 0, 20], 'normal': [0, -1, 0], 'height': 8, 'depth': -1}),
+     ('save_file', {'format': 'step', 'name': 'parity_step_text'}),
+     ('transform_body', {'rotate': {'axis': [1, 0, 0], 'angle': 33}}),
+     ('save_file', {'format': 'step', 'name': 'parity_step_tilt'}),
+     ('new_shape', {'shape': 'sphere', 'size': 30}),
+     ('save_file', {'format': 'step', 'name': 'parity_step_ball'}),
+     ('get_state', {})],
     # узоры на гранях куба: соты, рельеф сот (seed), вдавленный меандр, вихри
     # с поворотом, накатка; ошибки полосы и вида
     [

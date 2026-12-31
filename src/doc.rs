@@ -7016,7 +7016,7 @@ fn exec(d: &mut Doc, name: &str, args: &Json) -> Result<Json, String> {
                 "glb" => glb_bytes(d).map(|b| file_result(d, args, &b, "glb", vec![])),
                 "obj" => Ok(file_result(d, args, crate::export::obj(&d.mesh, &d.name, crate::BUILD).as_bytes(), "obj", vec![])),
                 "step" => {
-                    // гранёный STEP описывает твёрдое тело: с дырой файл был бы неверным
+                    // STEP описывает твёрдое тело: с дырой файл был бы неверным
                     if crate::face::count_boundary_edges(&d.mesh) != 0 {
                         Err("STEP needs a closed solid — the model has open edges".into())
                     } else {

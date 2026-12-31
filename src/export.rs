@@ -87,9 +87,12 @@ pub fn obj(pos: &[f32], name: &str, build: &str) -> String {
     out.join("\n") + "\n"
 }
 
-/// buildSTEP: AP214, гранёное тело (FACETED_BREP); stamp — toISOString().slice(0, 19)
+/// buildSTEP: AP214. Тело — грани, цилиндры и конусы (ADVANCED_BREP, step.rs в
+/// ядре); не вышло — гранёное (FACETED_BREP), каждый треугольник — плоская
+/// грань. stamp — toISOString().slice(0, 19)
 pub fn step(pos: &[f32], name: &str, build: &str, stamp: &str) -> String {
-    let (verts, tris) = indexed(pos);
+    // паника ядра — гранёный вид, как ловушка wasm во вкладке
+    let solid = std::panic::catch_unwind(|| zc_core::step_solid(pos)).ok().flatten().map(|r| r.0);
     // (+v.toFixed(6)).toString(), без точки — с точкой на конце
     let num = |v: f32| {
         let mut t = js_num_str(to_fixed(v as f64, 6).parse::<f64>().unwrap_or(f64::NAN));
@@ -117,7 +120,7 @@ pub fn step(pos: &[f32], name: &str, build: &str, stamp: &str) -> String {
     let u_len = add("(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))".into());
     let u_ang = add("(NAMED_UNIT(*)PLANE_ANGLE_UNIT()SI_UNIT($,.RADIAN.))".into());
     let u_sol = add("(NAMED_UNIT(*)SI_UNIT($,.STERADIAN.)SOLID_ANGLE_UNIT())".into());
-    let unc = add(format!("UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(1.E-05),#{u_len},'distance_accuracy_value','confusion accuracy')"));
+    let unc = add(format!("UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE({}),#{u_len},'distance_accuracy_value','confusion accuracy')", if solid.is_some() { "1.E-03" } else { "1.E-05" }));
     let ctx = add(format!(
         "(GEOMETRIC_REPRESENTATION_CONTEXT(3)GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#{unc}))GLOBAL_UNIT_ASSIGNED_CONTEXT((#{u_len},#{u_ang},#{u_sol}))REPRESENTATION_CONTEXT('Context #1','3D Context with UNIT and UNCERTAINTY'))"
     ));
@@ -125,30 +128,36 @@ pub fn step(pos: &[f32], name: &str, build: &str, stamp: &str) -> String {
     let dz = add("DIRECTION('',(0.,0.,1.))".into());
     let dx = add("DIRECTION('',(1.,0.,0.))".into());
     let ax = add(format!("AXIS2_PLACEMENT_3D('',#{o},#{dz},#{dx})"));
-    let pts: Vec<usize> = verts.iter().map(|v| add(format!("CARTESIAN_POINT('',({},{},{}))", num(v[0]), num(v[1]), num(v[2])))).collect();
-    let faces: Vec<usize> = tris
-        .iter()
-        .map(|t| {
-            let lp = add(format!("POLY_LOOP('',(#{},#{},#{}))", pts[t[0]], pts[t[1]], pts[t[2]]));
-            let bound = add(format!("FACE_OUTER_BOUND('',#{lp},.T.)"));
-            add(format!("FACE('',(#{bound}))"))
-        })
-        .collect();
-    let list: Vec<String> = faces.iter().map(|f| format!("#{f}")).collect();
-    let shell = add(format!("CLOSED_SHELL('',({}))", list.join(",")));
-    let brep = add(format!("FACETED_BREP('{nm}',#{shell})"));
-    let rep = add(format!("FACETED_BREP_SHAPE_REPRESENTATION('{nm}',(#{brep},#{ax}),#{ctx})"));
-    add(format!("SHAPE_DEFINITION_REPRESENTATION(#{pds},#{rep})"));
+    if solid.is_none() {
+        let (verts, tris) = indexed(pos);
+        let pts: Vec<usize> = verts.iter().map(|v| add(format!("CARTESIAN_POINT('',({},{},{}))", num(v[0]), num(v[1]), num(v[2])))).collect();
+        let faces: Vec<usize> = tris
+            .iter()
+            .map(|t| {
+                let lp = add(format!("POLY_LOOP('',(#{},#{},#{}))", pts[t[0]], pts[t[1]], pts[t[2]]));
+                let bound = add(format!("FACE_OUTER_BOUND('',#{lp},.T.)"));
+                add(format!("FACE('',(#{bound}))"))
+            })
+            .collect();
+        let list: Vec<String> = faces.iter().map(|f| format!("#{f}")).collect();
+        let shell = add(format!("CLOSED_SHELL('',({}))", list.join(",")));
+        let brep = add(format!("FACETED_BREP('{nm}',#{shell})"));
+        let rep = add(format!("FACETED_BREP_SHAPE_REPRESENTATION('{nm}',(#{brep},#{ax}),#{ctx})"));
+        add(format!("SHAPE_DEFINITION_REPRESENTATION(#{pds},#{rep})"));
+    }
     let mut out = vec![
         "ISO-10303-21;".to_string(),
         "HEADER;".into(),
-        "FILE_DESCRIPTION(('GraviCAD faceted solid'),'2;1');".into(),
+        format!("FILE_DESCRIPTION(('GraviCAD {}solid'),'2;1');", if solid.is_some() { "" } else { "faceted " }),
         format!("FILE_NAME('{nm}.step','{stamp}',(''),(''),'GraviCAD {}','GraviCAD','');", esc(build)),
         "FILE_SCHEMA(('AUTOMOTIVE_DESIGN { 1 0 10303 214 1 1 1 1 }'));".into(),
         "ENDSEC;".into(),
         "DATA;".into(),
     ];
     out.extend(l);
+    if let Some(t) = solid {
+        out.push(t.trim_end().replace("%N", &nm));
+    }
     out.extend(["ENDSEC;".to_string(), "END-ISO-10303-21;".into(), String::new()]);
     out.join("\n")
 }
