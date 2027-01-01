@@ -1237,6 +1237,10 @@ CHAINS = [
      ('mirror_body', {'plane_point': [25.3703, 232.0256, 25.1], 'plane_normal': [0, 0, -1], 'mode': 'join'}),
      ('transform_body', {'rotate': {'axis': [0, 0, 1], 'angle': 30}}),
      ('transform_body', {'move': [-0.67, 0.62, -2.48], 'copies': 1})],
+    # зеркальная копия встала стенкой на стенку с нахлёстом; --wide plate 8620000000018
+    [('import_3mf', {'path': 'tests/fixtures/bench_plate.3mf'}),
+     ('pattern_body', {'axis_point': [1.6487, 156.1519, 0.6], 'axis': [0, 1, 0], 'count': 5, 'angle': 150}),
+     ('mirror_body', {'plane_point': [-14.7214, 103.0506, -8.1584], 'plane_normal': [0, 1, 0], 'mode': 'join'})],
     # грань вытянута сквозь копию на теле в 115 тысяч треугольников; --wide final 8500000000006
     [('import_3mf', {'path': 'tests/fixtures/bench_final.3mf'}),
      ('transform_body', {'move': [2.64, 4.16, -2.67], 'copies': 1}),

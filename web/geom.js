@@ -3203,6 +3203,8 @@ function foldLadder(local, film = false){
       // загиб «бантиком» — только на Rust (cut_folds), и только если плёнки
       // не осталось (ниже)
       src => { const m = geomRustOn() ? geomCoreRun('zc_cut_folds', src) : null; if(!m) return false; setMeshFromArray(m); cleanupMesh(); return true; },
+      // двойная стенка у нахлёста копии на тело — только на Rust (cancel_fold_walls)
+      src => { const m = geomRustOn() ? geomCoreRun('zc_cancel_fold_walls', src) : null; if(!m) return false; setMeshFromArray(m); cleanupMesh(); return true; },
     ];
     const win = local ? foldWindow(keep, FOLD_RINGS) : null;
     const src = win && win[1].length ? win[0] : keep, rest = win && win[1].length ? win[1] : null;
@@ -3233,7 +3235,7 @@ function foldLadder(local, film = false){
       const n = nonManifoldEdgeCount(); if(n > n0) continue;
       // свеча не вправе вывернуть треугольник (как в fold_ladder)
       const t = turnedEdgeCount(m); if(t > 0 && t > turnedEdgeCount(keep)) continue;
-      if(ci === 12 && !film && geomCoreCall('zc_has_film', m) > 0) continue;
+      if(ci >= 12 && !film && geomCoreCall('zc_has_film', m) > 0) continue;
       const v = meshVolumeOf(m);
       if(Math.abs(v - v0) <= tol){ ok = true; got = [f, o, n, v]; break; }
       } finally { if(zcProfLog) zcProfLog.push([(local ? 'w' : 'b') + pass + ' check', Math.round(performance.now() - tc)]); }

@@ -7,7 +7,11 @@
 
 use crate::{js_hypot3, js_round, key_of, split_chords, FxMap};
 
+/// ключ плоскости: нормаль и расстояние, огрублённые
+type PlaneKey = (i64, i64, i64, i64);
+
 struct Group {
+    key: PlaneKey,
     n: [f64; 3],
     tris: Vec<(usize, bool)>, // (треугольник, ориентация «+»)
 }
@@ -20,7 +24,7 @@ fn rk(x: f64) -> i64 {
 
 /// Группы копланарных треугольников в порядке первого появления (Map в JS).
 fn plane_groups(pos: &[f32]) -> Vec<Group> {
-    let mut idx: FxMap<(i64, i64, i64, i64), usize> = FxMap::default();
+    let mut idx: FxMap<PlaneKey, usize> = FxMap::default();
     let mut groups: Vec<Group> = Vec::new();
     for t in 0..pos.len() / 9 {
         let o = t * 9;
@@ -45,7 +49,7 @@ fn plane_groups(pos: &[f32]) -> Vec<Group> {
         let d = nx * p(0) + ny * p(1) + nz * p(2);
         let key = (rk(nx * 200.0), rk(ny * 200.0), rk(nz * 200.0), rk(d * 20.0));
         let gi = *idx.entry(key).or_insert_with(|| {
-            groups.push(Group { n: [nx, ny, nz], tris: Vec::new() });
+            groups.push(Group { key, n: [nx, ny, nz], tris: Vec::new() });
             groups.len() - 1
         });
         groups[gi].tris.push((t, orient));
@@ -60,18 +64,40 @@ fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
 
 /// Вход — треугольники по 9 чисел. `None` — сетка не изменилась.
 pub fn heal_coplanar_overlaps(before: &[f32]) -> Option<Vec<f32>> {
+    annihilate(before, None)
+}
+
+/// Две стенки легли друг на друга навстречу лишь частью, и у края остался
+/// загиб: копия встала стороной к телу, а булева двойную стенку не сняла.
+/// `heal_coplanar_overlaps` режет только крупную сторону рёбрами меньшей, и
+/// непокрытый край меньшей уходил вместе с накрытым — дыра (зеркало
+/// plate --wide 8620000000018). Здесь обе стороны режут друг друга, и только
+/// в плоскостях, где есть загибы; потом швы сводятся. `None` — нечего
+pub fn cancel_fold_walls(pos: &[f32]) -> Option<Vec<f32>> {
+    let marks = crate::fold_tris(pos);
+    let planes: Vec<PlaneKey> = plane_groups(pos).into_iter().filter(|g| g.tris.iter().any(|x| marks[x.0])).map(|g| g.key).collect();
+    if planes.is_empty() {
+        return None;
+    }
+    let out = annihilate(pos, Some(&planes))?;
+    Some(crate::heal_tj_loop(&out, 42).unwrap_or(out))
+}
+
+/// `only` — плоскости, где обе стороны режут друг друга; остальные не трогать
+fn annihilate(before: &[f32], only: Option<&[PlaneKey]>) -> Option<Vec<f32>> {
+    let skip = |g: &Group| only.is_some_and(|o| !o.contains(&g.key));
     // фаза 1: взаимная врезка рёбер (нережущие хорды split_chords пропустит)
     let mut segs: Vec<f64> = Vec::new();
     for g in plane_groups(before) {
         let np = g.tris.iter().filter(|x| x.1).count();
         let nm = g.tris.len() - np;
-        if np == 0 || nm == 0 {
+        if np == 0 || nm == 0 || skip(&g) {
             continue;
         }
         let side = np <= nm; // меньшая сторона: её рёбрами режем крупную
         let mut seen: FxMap<((i64, i64, i64), (i64, i64, i64)), ()> = FxMap::default();
         for &(t, o) in &g.tris {
-            if o != side {
+            if o != side && only.is_none() {
                 continue;
             }
             for e in 0..3 {
@@ -97,7 +123,7 @@ pub fn heal_coplanar_overlaps(before: &[f32]) -> Option<Vec<f32>> {
     for g in plane_groups(pos) {
         let pls: Vec<usize> = g.tris.iter().filter(|x| x.1).map(|x| x.0).collect();
         let mns: Vec<usize> = g.tris.iter().filter(|x| !x.1).map(|x| x.0).collect();
-        if pls.is_empty() || mns.is_empty() {
+        if pls.is_empty() || mns.is_empty() || skip(&g) {
             continue;
         }
         let n = g.n;
@@ -170,6 +196,29 @@ mod tests {
             let (vx, vy) = (t[6] - t[0], t[7] - t[1]);
             assert!(ux * vy - uy * vx > 0.0);
         }
+    }
+
+    /// тело из двух брусков, чьи стенки x = 1 легли навстречу с нахлёстом:
+    /// накрытое уходит с обеих сторон, края остаются, дыр нет
+    #[test]
+    fn half_covered_walls_cancel_without_a_hole() {
+        let quad = |o: &mut Vec<f32>, p: [[f32; 3]; 4]| for i in [0, 1, 2, 0, 2, 3] { o.extend_from_slice(&p[i]); };
+        let bx = |o: &mut Vec<f32>, a: [f32; 3], b: [f32; 3]| {
+            let p = |i: usize| [if i & 1 > 0 { b[0] } else { a[0] }, if i & 2 > 0 { b[1] } else { a[1] }, if i & 4 > 0 { b[2] } else { a[2] }];
+            for f in [[0, 2, 3, 1], [4, 5, 7, 6], [0, 1, 5, 4], [2, 6, 7, 3], [0, 4, 6, 2], [1, 3, 7, 5]] {
+                quad(o, f.map(p));
+            }
+        };
+        let mut m = Vec::new();
+        bx(&mut m, [0., 0., 0.], [1., 2., 1.]);
+        bx(&mut m, [1., 1., 0.], [2., 3., 1.]);
+        let n = plane_groups(&m).into_iter().find(|g| g.n[0] > 0.9 && g.tris.len() == 4).unwrap().key;
+        let out = annihilate(&m, Some(&[n])).unwrap();
+        let out = crate::heal_tj_loop(&out, 42).unwrap_or(out);
+        assert_eq!(crate::open_edge_count(&out), 0);
+        let wall: f32 = out.chunks_exact(9).filter(|t| t[0] == 1. && t[3] == 1. && t[6] == 1.)
+            .map(|t| ((t[4] - t[1]) * (t[8] - t[2]) - (t[5] - t[2]) * (t[7] - t[1])).abs() / 2.).sum();
+        assert!((wall - 2.0).abs() < 1e-5, "{wall}");
     }
 
     #[test]

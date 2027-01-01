@@ -3088,7 +3088,7 @@ fn fold_ladder(d: &mut Doc, local: bool, film: bool) {
         // свечи по одной, до первой годной (как cands в fixFolds): следующие
         // не считаются — раньше считались все, и годная шестая всё равно
         // ждала седьмую
-        let cands: [fn(&[f32]) -> Option<Vec<f32>>; 13] = [
+        let cands: [fn(&[f32]) -> Option<Vec<f32>>; 14] = [
             |m| zc_core::flip_folds(m),
             |m| zc_core::repair_fold_pairs(m, 4).ok().map(|r| zc_core::cleanup_mesh(&r).unwrap_or(r)),
             |m| zc_core::heal_coplanar_overlaps(m).map(|r| zc_core::cleanup_mesh(&r).unwrap_or(r)),
@@ -3123,6 +3123,10 @@ fn fold_ladder(d: &mut Doc, local: bool, film: bool) {
             // стенками не осталось (ниже): её снимает повтор со сдвигом, а
             // без загибов он не запустился бы (join_tail)
             |m| zc_core::cut_folds(m).map(|r| zc_core::cleanup_mesh(&r).unwrap_or(r)),
+            // четырнадцатая: копия встала стенкой на стенку тела лишь частью,
+            // и нахлёст остался двойной стенкой (зеркало plate --wide
+            // 8620000000018). Плёнки после неё тоже быть не должно
+            |m| zc_core::cancel_fold_walls(m).map(|r| zc_core::cleanup_mesh(&r).unwrap_or(r)),
         ];
         let win = if local { zc_core::fold_window(&d.mesh, FOLD_RINGS) } else { None };
         let (src, rest): (&[f32], &[f32]) = match &win {
@@ -3168,7 +3172,7 @@ fn fold_ladder(d: &mut Doc, local: bool, film: bool) {
             if t > 0 && t > zc_core::turned_edge_count(&d.mesh) {
                 continue;
             }
-            if ci == 12 && !film && zc_core::has_film(&m) {
+            if ci >= 12 && !film && zc_core::has_film(&m) {
                 continue;
             }
             let v = mesh_volume(&m);
@@ -7658,6 +7662,24 @@ mod tests {
             exec(&mut d, t, &Json::parse(a).unwrap()).unwrap();
             assert_eq!((tears(&d.mesh), zc_core::fold_kinds(&d.mesh).0), (0, 0), "{t}");
         }
+    }
+    #[test]
+    fn a_mirror_half_standing_on_a_wall_leaves_no_double_wall() {
+        // копия встала стенкой на стенку тела с нахлёстом 1.5 × 0.4 мм: он
+        // оставался двойной стенкой, 2 загиба и 53 с попыток (plate --wide
+        // 8620000000018)
+        let path = format!("{}/tests/fixtures/bench_plate.3mf", env!("CARGO_MANIFEST_DIR")).replace('\\', "/");
+        let mut d = Doc::empty(0);
+        import_3mf(&mut d, &Json::parse(&format!(r#"{{"path":"{}"}}"#, path)).unwrap()).unwrap();
+        for (t, a) in [
+            ("pattern_body", r#"{"axis_point": [1.6487, 156.1519, 0.6], "axis": [0, 1, 0], "count": 5, "angle": 150}"#),
+            ("mirror_body", r#"{"plane_point": [-14.7214, 103.0506, -8.1584], "plane_normal": [0, 1, 0], "mode": "join"}"#),
+        ] {
+            exec(&mut d, t, &Json::parse(a).unwrap()).unwrap();
+            assert_eq!((tears(&d.mesh), zc_core::fold_kinds(&d.mesh).0), (0, 0), "{t}");
+        }
+        assert!(!zc_core::has_film(&d.mesh));
+        assert!((mesh_volume(&d.mesh) - 18949.85).abs() < 1.0);
     }
     #[test]
     fn a_face_pulled_through_a_copy_joins_it_on_a_big_body() {

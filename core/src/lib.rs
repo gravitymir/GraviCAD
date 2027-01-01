@@ -47,7 +47,7 @@ pub use films::has_film;
 pub use cracks::{non_manifold_edge_count, turned_edge_count, boundary_loops, close_sliver_holes, drop_flap_slivers, heal_all, heal_all_keep_coplanar, heal_cracks, open_edge_count, edge_defects, remove_inverted_shells, weld_open_vertices};
 pub use collinear::{collapse_collinear_vertices, collapse_fold_ridges, refan_sliver_strips, weld_fold_vertices, weld_vertices, Protect};
 mod coplanar;
-pub use coplanar::heal_coplanar_overlaps;
+pub use coplanar::{cancel_fold_walls, heal_coplanar_overlaps};
 mod retile;
 pub use retile::{retile_folds, retile_folds_local};
 mod slivers;
@@ -1247,6 +1247,11 @@ mod ffi {
     #[unsafe(no_mangle)]
     pub extern "C" fn zc_retile_folds(local: u32) -> usize {
         put(IN.with(|b| if local != 0 { super::retile_folds_local(&b.borrow()) } else { super::retile_folds(&b.borrow()) }))
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn zc_cancel_fold_walls() -> usize {
+        put(IN.with(|b| super::cancel_fold_walls(&b.borrow())))
     }
 
     #[unsafe(no_mangle)]
