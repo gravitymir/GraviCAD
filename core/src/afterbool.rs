@@ -1361,9 +1361,179 @@ fn tidy_after(pos: &[f32], weld: f64, lock: &Lock) -> Option<Vec<f32>> {
     if cur.as_slice() == pos { None } else { Some(cur) }
 }
 
+/// Сколько материала вправе снять или добавить один шаг подрезки, мм³
+const TIP_VOL: f64 = 0.003;
+
+/// Кончик честного лезвия тоньше 0.01 мм с раствором меньше 3°: тело срезало
+/// лезвие копии, и из-под него торчит полоска в несколько микрон толщиной
+/// (копия final --wide 8970000000008, копия gear 8950000000019). Сдвиг копии
+/// тут не поможет — лезвие такое у самой детали. Вершина кромки уходит
+/// в соседнюю; выбирается шаг, после которого загибов меньше всего, а при
+/// равных меньше их площадь. Снятый объём (тетраэдры между старым и новым
+/// местом граней) — не больше TIP_VOL на шаг. `None` — нечего
+pub fn trim_fold_tips(pos: &[f32]) -> Option<Vec<f32>> {
+    let mut cur = pos.to_vec();
+    let mut any = false;
+    for _ in 0..24 {
+        let mark = fold_tris(&cur);
+        let bad: Vec<usize> = (0..mark.len()).filter(|&t| mark[t]).collect();
+        if bad.is_empty() || bad.len() > 64 {
+            break;
+        }
+        let (cid, nv) = crate::cracks::corner_ids(&cur);
+        let mut on: Vec<Vec<usize>> = vec![Vec::new(); nv];
+        for (c, &v) in cid.iter().enumerate() {
+            if on[v as usize].last() != Some(&(c / 3)) {
+                on[v as usize].push(c / 3);
+            }
+        }
+        let at = |v: usize| {
+            let t = on[v][0];
+            let c = (0..3).map(|j| t * 3 + j).find(|&c| cid[c] as usize == v).unwrap();
+            [cur[c * 3], cur[c * 3 + 1], cur[c * 3 + 2]]
+        };
+        let ids = |ts: &[usize]| {
+            let mut out: Vec<usize> = Vec::new();
+            for &t in ts {
+                for j in 0..3 {
+                    let v = cid[t * 3 + j] as usize;
+                    if !out.contains(&v) {
+                        out.push(v);
+                    }
+                }
+            }
+            out
+        };
+        let mut best: Option<(i64, f64, usize, Vec<f32>, Vec<usize>)> = None;
+        // кромка: общее ребро двух помеченных, что смотрят навстречу. Корень
+        // лезвия не трогаем — его сдвиг кривил бы стенку рядом
+        let mut ridge: Vec<usize> = Vec::new();
+        for (i, &t) in bad.iter().enumerate() {
+            for &u in &bad[i + 1..] {
+                let (a, b) = (ids(&[t]), ids(&[u]));
+                let common: Vec<usize> = a.into_iter().filter(|v| b.contains(v)).collect();
+                let (n, k) = (tri_cross(&cur, t), tri_cross(&cur, u));
+                if common.len() == 2 && n[0] * k[0] + n[1] * k[1] + n[2] * k[2] < 0.0 {
+                    for v in common {
+                        if !ridge.contains(&v) {
+                            ridge.push(v);
+                        }
+                    }
+                }
+            }
+        }
+        for v in ridge {
+            let near = ids(&on[v]);
+            let mut zone: Vec<usize> = near.iter().flat_map(|&w| on[w].iter().copied()).collect();
+            zone.sort_unstable();
+            zone.dedup();
+            let take = |f: &dyn Fn(usize) -> Option<[[f32; 3]; 3]>| zone.iter().filter_map(|&t| f(t)).flatten().flatten().collect::<Vec<f32>>();
+            let tri = |t: usize| [0, 1, 2].map(|j| at(cid[t * 3 + j] as usize));
+            let was = take(&|t| Some(tri(t)));
+            let score = |m: &[f32]| {
+                let k = fold_tris(m);
+                let a: f64 = (0..k.len()).filter(|&t| k[t]).map(|t| tri_area(m, t)).sum();
+                (fold_kinds(m).0 as i64, a)
+            };
+            let (f0, a0) = score(&was);
+            let (o0, n0, t0) = (open_edge_count(&was), non_manifold_edge_count(&was), crate::turned_edge_count(&was));
+            for &w in near.iter().filter(|&&w| w != v) {
+                let (pv, pw) = (at(v).map(|x| x as f64), at(w).map(|x| x as f64));
+                let swept: f64 = on[v].iter().map(|&t| {
+                    let q = tri(t).map(|p| p.map(|x| x as f64));
+                    let [a, b, c] = q.map(|p| [p[0] - pw[0], p[1] - pw[1], p[2] - pw[2]]);
+                    ((a[0] * (b[1] * c[2] - b[2] * c[1]) - a[1] * (b[0] * c[2] - b[2] * c[0]) + a[2] * (b[0] * c[1] - b[1] * c[0])) / 6.0).abs()
+                }).sum();
+                if swept > TIP_VOL || pv == pw {
+                    continue;
+                }
+                // новые номера вершин; сложившиеся треугольники и встречные пары долой
+                let to = |t: usize| [0, 1, 2].map(|j| { let u = cid[t * 3 + j] as usize; if u == v { w } else { u } });
+                let mut gone: Vec<usize> = on[v].iter().copied().filter(|&t| { let q = to(t); q[0] == q[1] || q[1] == q[2] || q[2] == q[0] }).collect();
+                for &t in &on[v] {
+                    if gone.contains(&t) {
+                        continue;
+                    }
+                    let q = to(t);
+                    let twin = on[w].iter().chain(on[v].iter()).copied().find(|&u| {
+                        let r = to(u);
+                        u != t && !gone.contains(&u) && (0..3).any(|k| r[k] == q[0] && r[(k + 1) % 3] == q[2] && r[(k + 2) % 3] == q[1])
+                    });
+                    if let Some(u) = twin {
+                        gone.extend([t, u]);
+                    }
+                }
+                let now = take(&|t| if gone.contains(&t) { None } else { Some(to(t).map(&at)) });
+                let (f, a) = score(&now);
+                let (df, da) = (f - f0, a - a0);
+                if df > 0 || (df == 0 && da > -1e-9) {
+                    continue;
+                }
+                if best.as_ref().is_some_and(|b| (b.0, b.1) <= (df, da)) {
+                    continue;
+                }
+                if open_edge_count(&now) > o0 || non_manifold_edge_count(&now) > n0 || crate::turned_edge_count(&now) > t0 {
+                    continue;
+                }
+                best = Some((df, da, zone[0], now, zone.clone()));
+            }
+        }
+        let Some((_, _, _, now, zone)) = best else { break };
+        let mut out = Vec::with_capacity(cur.len());
+        let mut z = zone.iter().peekable();
+        for t in 0..cur.len() / 9 {
+            if z.peek() == Some(&&t) {
+                z.next();
+            } else {
+                out.extend_from_slice(&cur[t * 9..t * 9 + 9]);
+            }
+        }
+        out.extend_from_slice(&now);
+        cur = out;
+        any = true;
+    }
+    if any && fold_kinds(&cur).0 < fold_kinds(pos).0 { Some(cur) } else { None }
+}
+fn tri_area(m: &[f32], t: usize) -> f64 {
+    let n = tri_cross(m, t);
+    (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt() * 0.5
+}
+fn tri_cross(m: &[f32], t: usize) -> V3 {
+    let p = |k: usize| [m[t * 9 + k] as f64, m[t * 9 + k + 1] as f64, m[t * 9 + k + 2] as f64];
+    let (a, b, c) = (p(0), p(3), p(6));
+    let (u, v) = ([b[0] - a[0], b[1] - a[1], b[2] - a[2]], [c[0] - a[0], c[1] - a[1], c[2] - a[2]]);
+    [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_blade_tip_thinner_than_ten_microns_is_trimmed() {
+        // брусок 2 × 1 × 1, снизу у края — лезвие высотой 0.13 и толщиной
+        // 0.006 мм у корня
+        let q = [[0f32, 0.], [0.003, -0.13], [0.006, 0.], [1., 0.], [1., 1.], [0., 1.]];
+        let mut pos: Vec<f32> = Vec::new();
+        let mut tri = |t: [[f32; 3]; 3]| pos.extend(t.iter().flatten());
+        let p = |x: f32, i: usize| [x, q[i][0], q[i][1]];
+        for i in 0..6 {
+            let j = (i + 1) % 6;
+            tri([p(0., i), p(0., j), p(2., j)]);
+            tri([p(0., i), p(2., j), p(2., i)]);
+        }
+        for [a, b, c] in [[0, 1, 2], [5, 0, 2], [5, 2, 3], [5, 3, 4]] {
+            tri([p(2., a), p(2., b), p(2., c)]);
+            tri([p(0., a), p(0., c), p(0., b)]);
+        }
+        assert_eq!((open_edge_count(&pos), non_manifold_edge_count(&pos)), (0, 0));
+        assert!(fold_kinds(&pos).0 > 0);
+        let r = trim_fold_tips(&pos).expect("trimmed");
+        assert_eq!((open_edge_count(&r), non_manifold_edge_count(&r), fold_kinds(&r).0), (0, 0, 0));
+        assert!((volume(&r).abs() - 2.0).abs() < 1e-3, "{} -> {}", volume(&pos), volume(&r));
+        // без лезвия снимать нечего
+        assert!(trim_fold_tips(&r).is_none());
+    }
 
     #[test]
     fn zero_height_tent_is_dissolved() {

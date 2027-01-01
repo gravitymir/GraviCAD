@@ -1757,7 +1757,8 @@ fn same_volume(a: f64, b: f64) -> bool {
 /// починить промежуточное тело массива; целое возвращается как есть. Объём
 /// меняться не вправе: полому куполу лечилки снимали внутреннюю оболочку, и
 /// сплошное тело сходило за целое (dome --wide 17200000: 66198 → 147386 мм³)
-fn mend(m: Vec<f32>, used_bool: bool, d: &Doc) -> Vec<f32> {
+/// `check` — верно ли собрано тело (см. fix_tips); None — сверить не с чем
+fn mend(m: Vec<f32>, used_bool: bool, d: &Doc, check: Option<&dyn Fn(&[f32]) -> bool>) -> Vec<f32> {
     let score = |m: &[f32]| (tears(m), zc_core::fold_kinds(m).0);
     let s0 = score(&m);
     if s0 == (0, 0) {
@@ -1768,6 +1769,9 @@ fn mend(m: Vec<f32>, used_bool: bool, d: &Doc) -> Vec<f32> {
     d2.mesh = settle(c, used_bool, &d.lock());
     if zc_core::fold_kinds(&d2.mesh).0 > 0 {
         fix_folds(&mut d2);
+        if let Some(c) = check {
+            fix_tips(&mut d2, false, c);
+        }
     }
     // −0 → 0: лечилки вкладки и сервера расходились знаком нуля
     if score(&d2.mesh) < s0 && same_volume(mesh_volume(&m), mesh_volume(&d2.mesh)) { d2.mesh.iter().map(|x| x + 0.0).collect() } else { m }
@@ -1848,7 +1852,7 @@ fn join_whole(pos: &[f32], body: &[usize], cur: &[[V3; 3]], mats: &[crate::xform
             return (v, Ok(Err(usize::MAX)));
         }
         let good = |u: Vec<f32>| {
-            let u = mend(u, true, d);
+            let u = mend(u, true, d, Some(&|u| zc_core::joined_ray_misses(u) <= zc_core::JOIN_RAY_MISSES));
             let bad = tears(&u) + zc_core::fold_kinds(&u).0;
             if bad > 0 {
                 Err(bad)
@@ -2062,7 +2066,7 @@ fn moved_whole(pos: &[f32], m: &crate::xform::M4, d: &Doc) -> Option<Vec<f32>> {
     // целого не вышло — лучшее из починенных, если оно лучше нынешнего
     let mut best: Option<((usize, usize), Vec<f32>)> = None;
     let mut mended = |m: Vec<f32>| {
-        let m = mend(m, true, d);
+        let m = mend(m, true, d, None);
         let s = score(&m);
         if s == (0, 0) {
             return Some(m);
@@ -2165,6 +2169,8 @@ fn apply_body_or(d: &mut Doc, tris: Option<Vec<usize>>, mats: &[crate::xform::M4
     let v0 = mesh_volume(&pos0);
     let snap = d.snap();
     let mut used_bool = false;
+    // тело и копии до булевой — с ними сверяется итог (fix_tips)
+    let mut parts: Vec<f64> = if keep { cur.iter().flatten().flatten().copied().collect() } else { Vec::new() };
     // массив: сначала все копии разом, с одним округлением в конце
     // (join_copies); берём, только если тело вышло безупречным, иначе —
     // копии по одной, как ниже. Зеркалу (pin = false) первые попытки
@@ -2210,7 +2216,10 @@ fn apply_body_or(d: &mut Doc, tris: Option<Vec<usize>>, mats: &[crate::xform::M4
         let piece = piece_at([0.0; 3]);
         // копию массива порвало округление до 0.001 при повороте (plate
         // --wide --seed 19 --first 1: 20 разрывов) — тоже сначала починить
-        let piece = if many { tris_of(&mend(flat_of(&piece), false, d)) } else { piece };
+        let piece = if many { tris_of(&mend(flat_of(&piece), false, d, None)) } else { piece };
+        if keep {
+            parts.extend(piece.iter().flatten().flatten());
+        }
         let mut pb = crate::xform::Bx::empty();
         for t in &piece {
             for q in t {
@@ -2229,7 +2238,8 @@ fn apply_body_or(d: &mut Doc, tris: Option<Vec<usize>>, mats: &[crate::xform::M4
             // движком, и к пятой копии рвалось всё (cylinder --wide
             // --seed 9 --first 4: 0, 2, 16, 252 разрыва). Целое не трогаем
             let score = |m: &[f32]| (tears(m), zc_core::fold_kinds(m).0);
-            let mut best = mend(flat_of(&union_tris(&cur, &piece)?), true, d);
+            let sure = |p: &[[V3; 3]], u: &[f32]| is_union(&cur.iter().chain(p).flatten().flatten().copied().collect::<Vec<f64>>(), u);
+            let mut best = mend(flat_of(&union_tris(&cur, &piece)?), true, d, Some(&|u| sure(&piece, u)));
             let mut bs = score(&best);
             // не починилось — копия коснулась тела ровно по ребру (на нём
             // четыре грани, pyramid --wide --seed 16 --first 2) или легла
@@ -2241,9 +2251,9 @@ fn apply_body_or(d: &mut Doc, tris: Option<Vec<usize>>, mats: &[crate::xform::M4
                 if bs == (0, 0) || (!pin && i == 8 && bs.0 + bs.1 > 5) {
                     break;
                 }
-                let p2 = tris_of(&mend(flat_of(&piece_at(s)), false, d));
+                let p2 = tris_of(&mend(flat_of(&piece_at(s)), false, d, None));
                 let Ok(u) = union_tris(&cur, &p2) else { continue };
-                let u = mend(flat_of(&u), true, d);
+                let u = mend(flat_of(&u), true, d, Some(&|u| sure(&p2, u)));
                 let us = score(&u);
                 if us < bs {
                     (best, bs) = (u, us);
@@ -2332,8 +2342,14 @@ fn apply_body_or(d: &mut Doc, tris: Option<Vec<usize>>, mats: &[crate::xform::M4
         // зеркало с копией: стенки, легшие друг на друга поперёк плоскости,
         // её сдвиг не разводит (plate --wide 67700013: 172 с попыток
         // впустую) — лестница ещё раз, и плёнку между ними можно оставить
-        let was = if keep && crate::xform::det(&mats[0]) < 0.0 { Some(d.mesh.clone()) } else { None };
-        fix_folds(d);
+        // плёнка, бывшая в теле до копии, свечам не помеха: лезвие после
+        // move_edge (копия final --wide 8970000000008)
+        let film = zc_core::has_film(&pos);
+        let was = if keep && !film && crate::xform::det(&mats[0]) < 0.0 { Some(d.mesh.clone()) } else { None };
+        fix_folds_film(d, film);
+        if keep && used_bool && whole.is_none() {
+            fix_tips(d, film, &|m| is_union(&parts, m));
+        }
         if let Some(was) = was.filter(|_| zc_core::fold_kinds(&d.mesh).0 > 0) {
             let m = std::mem::replace(&mut d.mesh, was);
             fix_folds_film(d, true);
@@ -3084,6 +3100,27 @@ fn fix_folds_film(d: &mut Doc, film: bool) {
     if zc_core::fold_kinds(&d.mesh).0 > 0 {
         fold_ladder(d, false, film);
     }
+}
+/// Последнее средство, когда лестница не помогла, а тело цело: подрезать
+/// торчащие кончики лезвий (trim_fold_tips; копии final --wide
+/// 8970000000008, gear 8950000000019). Загиб бывает и признаком того, что
+/// булева потеряла кусок (shelf --wide 1300002: 1235 мм³), поэтому тело
+/// берётся, только если его признаёт `check` — лучи против тела и копий.
+/// `film` — плёнка была и до команды
+fn fix_tips(d: &mut Doc, film: bool, check: &dyn Fn(&[f32]) -> bool) {
+    if zc_core::fold_kinds(&d.mesh).0 == 0 || tears(&d.mesh) > 0 {
+        return;
+    }
+    let Some(m) = zc_core::trim_fold_tips(&d.mesh) else { return };
+    let m = zc_core::cleanup_mesh(&m).unwrap_or(m);
+    if zc_core::fold_kinds(&m).0 == 0 && tears(&m) == 0 && (film || !zc_core::has_film(&m)) && check(&m) {
+        d.mesh = m;
+    }
+}
+/// сошлось ли тело `m` с объединением `parts` (тело и копии подряд)
+fn is_union(parts: &[f64], m: &[f32]) -> bool {
+    let out: Vec<f64> = m.iter().map(|&x| x as f64).collect();
+    zc_core::union_ray_misses(parts, &out) <= zc_core::JOIN_RAY_MISSES
 }
 /// Проходы лестницы: local — свечи на окне (все свечи на каждом проходе),
 /// иначе — по всему телу, как до окна
@@ -7705,6 +7742,24 @@ mod tests {
         }
         assert!(!zc_core::has_film(&d.mesh));
         assert!((mesh_volume(&d.mesh) - 18949.85).abs() < 1.0);
+    }
+    #[test]
+    fn a_blade_tip_under_a_copy_is_trimmed() {
+        // тело срезает лезвие копии, и кончик тоньше 0.01 мм торчал загибом;
+        // сдвиги копии его не убирали, а тело от них расходилось с
+        // объединением на 41 мм³ (gear --wide 8950000000019)
+        let mut d = Doc::empty(0);
+        for (t, a) in [
+            ("new_shape", r#"{"shape": "gear"}"#),
+            ("pattern_body", r#"{"axis_point": [14.5664, 26.8062, 0.0], "axis": [0, 0, 1], "count": 4, "angle": 150}"#),
+            ("move_edge", r#"{"point": [-55.896, 42.1205, 11.0], "distance": 1.36, "end": "face"}"#),
+            ("extrude_face", r#"{"point": [-21.2539, 73.2612, 0.0], "normal": [0.0, 0.0, -1.0], "distance": -2.78}"#),
+            ("transform_body", r#"{"move": [3.55, 1.81, 2.46], "copies": 1}"#),
+        ] {
+            exec(&mut d, t, &Json::parse(a).unwrap()).unwrap();
+            assert_eq!((tears(&d.mesh), zc_core::fold_kinds(&d.mesh).0), (0, 0), "{t}");
+        }
+        assert!((mesh_volume(&d.mesh) - 277197.02).abs() < 1.0);
     }
     #[test]
     fn a_face_pulled_through_a_copy_joins_it_on_a_big_body() {

@@ -1241,6 +1241,15 @@ CHAINS = [
     [('import_3mf', {'path': 'tests/fixtures/bench_plate.3mf'}),
      ('pattern_body', {'axis_point': [1.6487, 156.1519, 0.6], 'axis': [0, 1, 0], 'count': 5, 'angle': 150}),
      ('mirror_body', {'plane_point': [-14.7214, 103.0506, -8.1584], 'plane_normal': [0, 1, 0], 'mode': 'join'})],
+    # кончик лезвия копии торчит из-под тела; --wide gear 8950000000019, final 8970000000008
+    [('new_shape', {'shape': 'gear'}),
+     ('pattern_body', {'axis_point': [14.5664, 26.8062, 0.0], 'axis': [0, 0, 1], 'count': 4, 'angle': 150}),
+     ('move_edge', {'point': [-55.896, 42.1205, 11.0], 'distance': 1.36, 'end': 'face'}),
+     ('extrude_face', {'point': [-21.2539, 73.2612, 0.0], 'normal': [0.0, 0.0, -1.0], 'distance': -2.78}),
+     ('transform_body', {'move': [3.55, 1.81, 2.46], 'copies': 1})],
+    [('import_3mf', {'path': 'tests/fixtures/bench_final.3mf'}),
+     ('move_edge', {'point': [2.0, 79.0, 36.567], 'distance': -1.05, 'end': 'face'}),
+     ('transform_body', {'move': [0.2, -3.37, 0.73], 'copies': 1})],
     # тяжёлое порванное зеркало: сдвиг плоскости раньше соединения заново; --wide shelf 8780000000001
     [('import_3mf', {'path': 'tests/fixtures/bench_shelf.3mf'}),
      ('mirror_body', {'plane_point': [89.1215, 247.0, 19.2224], 'plane_normal': [0.0, 1.0, 0.0], 'mode': 'join'}),

@@ -28,7 +28,7 @@
 //! выбранный движок с запасным `mesh_boolean` (manifold_bool.rs).
 
 mod afterbool;
-pub use afterbool::{bevel_finish, drop_needle_fins, flip_folds, cut_folds, drop_fold_fans, fold_gap, fold_kinds, fold_tris, fold_window, folded_edge_count, repair_fold_pairs, resolve_degenerate, resolve_needles, drop_hole_needles, solid_bool_finish, solid_bool_finish_local, tidy_after_bool, tidy_after_bool_fine, LOCAL_MARGIN};
+pub use afterbool::{bevel_finish, drop_needle_fins, flip_folds, cut_folds, trim_fold_tips, drop_fold_fans, fold_gap, fold_kinds, fold_tris, fold_window, folded_edge_count, repair_fold_pairs, resolve_degenerate, resolve_needles, drop_hole_needles, solid_bool_finish, solid_bool_finish_local, tidy_after_bool, tidy_after_bool_fine, LOCAL_MARGIN};
 mod boolean;
 pub mod jsmath;
 pub mod jspow;
@@ -1019,6 +1019,15 @@ mod ffi {
         IN.with(|b| super::joined_ray_misses(&b.borrow()))
     }
 
+    // union_ray_misses: IN = n чисел частей, потом тело
+    #[unsafe(no_mangle)]
+    pub extern "C" fn zc_union_misses(n: usize) -> usize {
+        IN.with(|b| {
+            let a: Vec<f64> = b.borrow().iter().map(|&x| x as f64).collect();
+            super::union_ray_misses(&a[..n], &a[n..])
+        })
+    }
+
     // для сверки с THREE.ShapeUtils.triangulateShape: SEG = [число контуров,
     // точек в каждом (первый — внешний), координаты x,y…]; ответ — номера
     // вершин (f32), zc_stat 1 — JS упал бы
@@ -1252,6 +1261,11 @@ mod ffi {
     #[unsafe(no_mangle)]
     pub extern "C" fn zc_cancel_fold_walls() -> usize {
         put(IN.with(|b| super::cancel_fold_walls(&b.borrow())))
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn zc_trim_fold_tips() -> usize {
+        put(IN.with(|b| super::trim_fold_tips(&b.borrow())))
     }
 
     #[unsafe(no_mangle)]

@@ -3147,6 +3147,29 @@ function retileFolds(pos, local){
 // (бит в бит с fix_folds в doc.rs)
 // Сначала лестница на окне вокруг загибов (foldWindow); не сняла всех —
 // прежняя по всему телу продолжает с того, что оставило окно (как fix_folds)
+// Подрезать торчащие кончики лезвий, когда лестница не помогла, а тело цело;
+// берётся, только если тело признаёт check (бит в бит с fix_tips в doc.rs)
+function fixTips(film, check){
+  const was = mesh.geometry.attributes.position.array;
+  if(!geomRustOn() || !foldKinds(was)[0] || openEdgeCount() + nonManifoldEdgeCount() > 0) return;
+  const m = geomCoreRun('zc_trim_fold_tips', was);
+  if(!m) return;
+  setMeshFromArray(m);
+  cleanupMesh();
+  const now = mesh.geometry.attributes.position.array;
+  if(!foldKinds(now)[0] && !(openEdgeCount() + nonManifoldEdgeCount()) && (film || !(geomCoreCall('zc_has_film', now) > 0)) && check(now)) return;
+  setMeshFromArray(was);
+}
+// сошлось ли тело m с объединением частей — списков треугольников (is_union)
+function isUnion(lists, m){
+  let n = 0;
+  for(const l of lists) n += l.length * 9;
+  const a = new Float32Array(n + m.length);
+  let o = 0;
+  for(const l of lists) for(const t of l) for(const p of t){ a[o++] = p.x; a[o++] = p.y; a[o++] = p.z; }
+  a.set(m, o);
+  return geomCoreCall('zc_union_misses', a, n) <= JOIN_RAY_MISSES;
+}
 function fixFolds(film = false){
   profT('ladder window', () => foldLadder(true, film));
   if(foldKinds(mesh.geometry.attributes.position.array)[0]) profT('ladder body', () => foldLadder(false, film));
@@ -4119,7 +4142,8 @@ function settleMesh(usedBool){
 function sameVolume(a, b){ return Math.abs(a - b) <= Math.max(0.5, Math.abs(a) * 1e-3); }
 // Починить промежуточное тело массива; объём меняться не вправе; целое возвращается как есть. Портит
 // текущую сетку — вызывающий её возвращает (бит в бит с mend в doc.rs)
-function mendTris(list, usedBool){
+// check — верно ли собрано тело (fixTips); null — сверить не с чем
+function mendTris(list, usedBool, check = null){
   const score = () => [openEdgeCount() + nonManifoldEdgeCount(), foldKinds(mesh.geometry.attributes.position.array)[0]];
   const arr = new Float32Array(list.length * 9);
   let o = 0;
@@ -4130,7 +4154,7 @@ function mendTris(list, usedBool){
   const v0 = meshVolumeOf(arr); // чистка может править arr на месте
   cleanupMesh();
   settleMesh(usedBool);
-  if(foldKinds(mesh.geometry.attributes.position.array)[0] > 0) fixFolds();
+  if(foldKinds(mesh.geometry.attributes.position.array)[0] > 0){ fixFolds(); if(check) fixTips(false, check); }
   const s1 = score();
   if(!(s1[0] < s0[0] || (s1[0] === s0[0] && s1[1] < s0[1])) || !sameVolume(v0, meshVolumeOf(mesh.geometry.attributes.position.array))) return {list, s: s0};
   // −0 → 0: лечилки вкладки и сервера расходились знаком нуля
@@ -4313,7 +4337,7 @@ function joinWhole(pos, body, cur, mats, grid = false, first = true, extra = fal
     if(v0 === null) v0 = vol;
     if(!sameVolume(v0, vol)) continue;
     const good = a => { // лучами: лечилки тоже теряют куски
-      const r = mendTris(trisOfArray(a), true);
+      const r = mendTris(trisOfArray(a), true, m => geomCoreCall('zc_joined_misses', m) <= JOIN_RAY_MISSES);
       if(r.s[0] !== 0 || r.s[1] !== 0) return {bad: r.s[0] + r.s[1]};
       const out = new Float32Array(r.list.length * 9);
       let i = 0;
@@ -4381,15 +4405,18 @@ function bodyMove(pos, body, mats, keep, many = mats.length > 1, pin = true, ext
   for(let t=0;t<nT;t++) if(keep || !inBody[t]) cur.push([V(pos, t*9), V(pos, t*9+3), V(pos, t*9+6)]);
   const boxOf = list => { const b = new THREE.Box3(); for(const t of list) for(const p of t) b.expandByPoint(p); return b; };
   let usedBool = false;
+  const parts = [cur]; // тело и копии до булевой — с ними сверяется итог
+  let one = false;
   try{
     // массив: сначала все копии разом, с одним округлением в конце; тело не
     // вышло безупречным — копии по одной
     const whole = many && (pin || extra) ? joinWhole(pos, body, cur, mats, false, pin, extra) : null;
-    if(whole){ cur = whole; usedBool = geomLastEngine = 'boolmesh'; }
+    if(whole){ one = true; cur = whole; usedBool = geomLastEngine = 'boolmesh'; }
     for(const M of whole ? [] : mats){
     let piece = bodyTrisTransformed(pos, body, M, [0, 0, 0], pin);
     // копию массива порвало округление при повороте — сначала починить
     if(many) piece = mendTris(piece, false).list;
+    parts.push(piece);
     // булева — только если габарит копии задевает хоть один треугольник
     const pb = boxOf(piece).expandByScalar(0.01), tb0 = new THREE.Box3();
     const touches = cur.some(t => { tb0.makeEmpty(); tb0.expandByPoint(t[0]); tb0.expandByPoint(t[1]); tb0.expandByPoint(t[2]); return tb0.intersectsBox(pb); });
@@ -4398,7 +4425,7 @@ function bodyMove(pos, body, mats, keep, many = mats.length > 1, pin = true, ext
       // к пятой копии рвали всё. Не починилось — копия коснулась тела ровно
       // по ребру или легла гранью на грань: сдвиг копии на микроны (бит в
       // бит с apply_body_transform в doc.rs)
-      const join = p => mendTris(trisOfArray(profT('bool', () => meshBooleanAuto(cur, p, 'union'))), true);
+      const join = p => mendTris(trisOfArray(profT('bool', () => meshBooleanAuto(cur, p, 'union'))), true, m => isUnion([cur, p], m));
       let best = join(piece);
       const tries = cur.length + piece.length > PATTERN_NUDGE_HEAVY ? 8 : PATTERN_NUDGES.length;
       for(const [i, s] of PATTERN_NUDGES.slice(0, tries).entries()){
@@ -4458,8 +4485,11 @@ function bodyMove(pos, body, mats, keep, many = mats.length > 1, pin = true, ext
   if(worse && !joined){
     // зеркало с копией: стенки поперёк плоскости её сдвиг не разводит —
     // лестница ещё раз, плёнку можно оставить (бит в бит с doc.rs)
-    const was = keep && geomRustOn() && mats[0].determinant() < 0 ? mesh.geometry.attributes.position.array.slice() : null;
-    fixFolds();
+    // плёнка, бывшая в теле до копии, свечам не помеха (бит в бит с doc.rs)
+    const film = geomRustOn() && geomCoreCall('zc_has_film', pos) > 0;
+    const was = keep && !film && geomRustOn() && mats[0].determinant() < 0 ? mesh.geometry.attributes.position.array.slice() : null;
+    fixFolds(film);
+    if(keep && usedBool && !one) fixTips(film, a => isUnion(parts, a));
     const m = mesh.geometry.attributes.position.array;
     if(was && foldKinds(m)[0]){
       setMeshFromArray(was);
