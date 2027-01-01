@@ -1241,6 +1241,12 @@ CHAINS = [
     [('import_3mf', {'path': 'tests/fixtures/bench_plate.3mf'}),
      ('pattern_body', {'axis_point': [1.6487, 156.1519, 0.6], 'axis': [0, 1, 0], 'count': 5, 'angle': 150}),
      ('mirror_body', {'plane_point': [-14.7214, 103.0506, -8.1584], 'plane_normal': [0, 1, 0], 'mode': 'join'})],
+    # тяжёлое порванное зеркало: сдвиг плоскости раньше соединения заново; --wide shelf 8780000000001
+    [('import_3mf', {'path': 'tests/fixtures/bench_shelf.3mf'}),
+     ('mirror_body', {'plane_point': [89.1215, 247.0, 19.2224], 'plane_normal': [0.0, 1.0, 0.0], 'mode': 'join'}),
+     ('transform_body', {'rotate': {'axis': [0, 1, 0], 'angle': 90}}),
+     ('pattern_body', {'axis_point': [19.55, 137.2238, 64.6844], 'axis': [-1.0, 0.0, 0.0], 'count': 5, 'angle': 360}),
+     ('mirror_body', {'plane_point': [65.0431, 305.7787, 87.55], 'plane_normal': [1, 0, 0], 'mode': 'join'})],
     # грань вытянута сквозь копию на теле в 115 тысяч треугольников; --wide final 8500000000006
     [('import_3mf', {'path': 'tests/fixtures/bench_final.3mf'}),
      ('transform_body', {'move': [2.64, 4.16, -2.67], 'copies': 1}),

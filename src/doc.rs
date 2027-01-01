@@ -2105,9 +2105,11 @@ fn join_tail(d: &mut Doc, pos: &[f32], body: &[usize], mats: &[crate::xform::M4]
 
 /// когда соединять без округления (join_tail) тело, оставшееся с дефектами:
 /// никогда; после лестницы; только порванное, до лестницы (остальное
-/// зеркало решает само — mirror_tail)
+/// зеркало решает само — mirror_tail); порванное — отказ (TORN), без лечения
 #[derive(Clone, Copy, PartialEq)]
-enum Join { Never, After, Torn }
+enum Join { Never, After, Torn, Stop }
+const TORN: &str = "the joined body is torn";
+type Moved = (Doc, Vec<(&'static str, Json)>);
 
 /// join_tail для готового ответа apply_body_transform (зеркало с копией)
 fn mirror_tail(d: &mut Doc, body: &Option<Vec<usize>>, m: &crate::xform::M4, r: &mut Vec<(&'static str, Json)>) {
@@ -2134,6 +2136,10 @@ fn mirror_tail(d: &mut Doc, body: &Option<Vec<usize>>, m: &crate::xform::M4, r: 
 /// `pin` — грани на плоскости зеркала остаются где были.
 /// `join` — тело с дефектами соединить заново целиком (join_tail)
 fn apply_body_transform(d: &mut Doc, tris: Option<Vec<usize>>, mats: &[crate::xform::M4], keep: bool, many: bool, pin: bool, extra: bool, join: Join) -> Result<Vec<(&'static str, Json)>, String> {
+    apply_body_or(d, tris, mats, keep, many, pin, extra, join, &|_| None)
+}
+/// `quick` — чем заменить тяжёлое порванное зеркало до соединения заново
+fn apply_body_or(d: &mut Doc, tris: Option<Vec<usize>>, mats: &[crate::xform::M4], keep: bool, many: bool, pin: bool, extra: bool, join: Join, quick: &dyn Fn(&Doc) -> Option<Moved>) -> Result<Vec<(&'static str, Json)>, String> {
     let pos = d.mesh.clone();
     let nt = pos.len() / 9;
     if nt == 0 {
@@ -2305,7 +2311,19 @@ fn apply_body_transform(d: &mut Doc, tris: Option<Vec<usize>>, mats: &[crate::xf
         // тело порвано, и загибов десятки: лестница такое не собирает, а на
         // тяжёлом стоит минуту — сначала соединение без округления
         // (зеркало shelf --wide 8110000000014)
-        if join == Join::Torn && keep && used_bool && !many && folds1 > JOIN_GRID_FOLDS && tears(&d.mesh) > 0 {
+        if matches!(join, Join::Torn | Join::Stop) && keep && used_bool && !many && folds1 > JOIN_GRID_FOLDS && tears(&d.mesh) > 0 {
+            if join == Join::Stop {
+                return Err(TORN.into());
+            }
+            // тяжёлое: соединение и лестница — полторы минуты, а сдвиг
+            // плоскости на микрон даёт целое тело за секунды (зеркало
+            // shelf --wide 8780000000001)
+            if nt > NUDGE_HEAVY {
+                if let Some((d2, r2)) = quick(d) {
+                    *d = d2;
+                    return Ok(r2);
+                }
+            }
             joined = join_tail(d, &pos, &body, mats, many);
             d.tail_tried = !joined;
         }
@@ -2536,7 +2554,30 @@ fn mirror_body(d: &mut Doc, a: &Json) -> Result<Json, String> {
     let n = crate::solids::normalize(n);
     let p = snap_axis_plane(v3_arg(a, "plane_point")?, n, 2000.0);
     let m = crate::xform::mirror(p, n);
-    let mut r = apply_body_transform(d, body.clone(), &[m], mode == "join", false, true, false, Join::Torn)?;
+    // половины с плоскостью, сдвинутой на 0.001 мм в обе стороны, — разом
+    let two = |d: &Doc, join: Join| -> Vec<(crate::xform::M4, Doc, Vec<(&'static str, Json)>)> {
+        let shift = |sg: f64| {
+            let p2 = [p[0] + sg * 0.001 * n[0], p[1] + sg * 0.001 * n[1], p[2] + sg * 0.001 * n[2]];
+            let m2 = crate::xform::mirror(p2, n);
+            let mut d2 = d.clone();
+            drop_last(&mut d2);
+            d2.pushes -= 1;
+            let r2 = apply_body_transform(&mut d2, body.clone(), &[m2], true, false, true, false, join).ok()?;
+            Some((m2, d2, r2))
+        };
+        std::thread::scope(|s| {
+            let h = s.spawn(|| shift(-1.0));
+            let a = shift(1.0);
+            [a, h.join().unwrap_or(None)].into_iter().flatten().collect()
+        })
+    };
+    // сдвиг мог оставить между половинами плёнку — такое не берём
+    let clean = |d2: &Doc, m0: &[f32]| zc_core::fold_kinds(&d2.mesh).0 == 0 && tears(&d2.mesh) == 0 && (!zc_core::has_film(&d2.mesh) || zc_core::has_film(m0));
+    let quick = |d: &Doc| {
+        let m0 = d.undo.last()?.mesh.clone();
+        two(d, Join::Stop).into_iter().find(|(_, d2, _)| clean(d2, &m0)).map(|(_, d2, r2)| (d2, r2))
+    };
+    let mut r = apply_body_or(d, body.clone(), &[m], mode == "join", false, true, false, Join::Torn, &quick)?;
     // Копия легла гранью на грань оригинала (наклонная канавка FINAL,
     // плоскость под 30°: её стенки отражаются друг в друга). На наклонной
     // плоскости точки сетки 0.001 лежат вразброс ±0.5 мкм, булева оставляет
@@ -2556,24 +2597,8 @@ fn mirror_body(d: &mut Doc, a: &Json) -> Result<Json, String> {
         if let (true, Some(m0)) = (f1 > 0, &before) {
             if f1 > zc_core::fold_kinds(m0).0 {
                 // обе стороны разом; берётся та же, что и подряд
-                let shift = |sg: f64| {
-                    let p2 = [p[0] + sg * 0.001 * n[0], p[1] + sg * 0.001 * n[1], p[2] + sg * 0.001 * n[2]];
-                    let m2 = crate::xform::mirror(p2, n);
-                    let mut d2 = d.clone();
-                    drop_last(&mut d2);
-                    d2.pushes -= 1;
-                    let r2 = apply_body_transform(&mut d2, body.clone(), &[m2], true, false, true, false, Join::Never).ok()?;
-                    Some((m2, d2, r2))
-                };
-                let two = std::thread::scope(|s| {
-                    let h = s.spawn(|| shift(-1.0));
-                    let a = shift(1.0);
-                    [a, h.join().unwrap_or(None)]
-                });
-                sides = two.into_iter().flatten().collect();
-                // сдвиг мог оставить между половинами плёнку — такое не берём
-                let clean = |d2: &Doc| zc_core::fold_kinds(&d2.mesh).0 == 0 && bad(&d2.mesh) == 0 && (!zc_core::has_film(&d2.mesh) || zc_core::has_film(m0));
-                if let Some(i) = sides.iter().position(|(_, d2, _)| clean(d2)) {
+                sides = two(d, Join::Never);
+                if let Some(i) = sides.iter().position(|(_, d2, _)| clean(d2, m0)) {
                     let (_, d2, r2) = sides.swap_remove(i);
                     *d = d2;
                     return Ok(bool_first(d, r2));
