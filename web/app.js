@@ -10842,11 +10842,13 @@ function commitExtrudeRun(){
   // делаем так же — тело ДО операции плюс замкнутая призма поднятия.
   // Локальная сшивка не справляется, когда стенки проходят сквозь другие
   // грани (поднятые донья кармана): получается тело внутри тела.
-  // На крупных сетках (колесо — 26 000 треугольников) BSP слишком дорог:
-  // там только точный путь, а если он не прошёл — локальная сшивка
+  // На крупных сетках (колесо — 26 000 треугольников) — только точный путь,
+  // а если он не прошёл, локальная сшивка. PAD_MAX — как в doc.rs: порог
+  // 80 000 остался от BSP, и на теле с копиями грань проходила сквозь копию
+  const PAD_MAX = 400000;
   let padded = false;
   const bigMesh = mesh.geometry.attributes.position.array.length/9 > 6000;
-  if(patchTris && mesh.geometry.attributes.position.array.length/9 <= 80000){
+  if(patchTris && mesh.geometry.attributes.position.array.length/9 <= PAD_MAX){
     const before = mesh.geometry.attributes.position.array.slice();
     const snap = undoStack[undoStack.length-1];
     try{

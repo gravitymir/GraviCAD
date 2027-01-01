@@ -28,7 +28,7 @@
 //! выбранный движок с запасным `mesh_boolean` (manifold_bool.rs).
 
 mod afterbool;
-pub use afterbool::{bevel_finish, drop_needle_fins, flip_folds, cut_folds, fold_gap, fold_kinds, fold_tris, fold_window, folded_edge_count, repair_fold_pairs, resolve_degenerate, resolve_needles, drop_hole_needles, solid_bool_finish, solid_bool_finish_local, tidy_after_bool, tidy_after_bool_fine, LOCAL_MARGIN};
+pub use afterbool::{bevel_finish, drop_needle_fins, flip_folds, cut_folds, drop_fold_fans, fold_gap, fold_kinds, fold_tris, fold_window, folded_edge_count, repair_fold_pairs, resolve_degenerate, resolve_needles, drop_hole_needles, solid_bool_finish, solid_bool_finish_local, tidy_after_bool, tidy_after_bool_fine, LOCAL_MARGIN};
 mod boolean;
 pub mod jsmath;
 pub mod jspow;
@@ -1252,6 +1252,11 @@ mod ffi {
     #[unsafe(no_mangle)]
     pub extern "C" fn zc_cut_folds() -> usize {
         put(IN.with(|b| super::cut_folds(&b.borrow())))
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn zc_drop_fold_fans() -> usize {
+        put(IN.with(|b| super::drop_fold_fans(&b.borrow())))
     }
 
     #[unsafe(no_mangle)]

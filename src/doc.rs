@@ -2075,7 +2075,12 @@ fn moved_whole(pos: &[f32], m: &crate::xform::M4, d: &Doc) -> Option<Vec<f32>> {
     let r = [(false, false), (true, false), (true, true)].into_iter().map(|(s, r)| moved(s, r)).find(|m| whole(m))
         .or_else(|| { let ap = apart(); if whole(&ap) { return Some(ap); } let l = lifted(&ap)?; if whole(&l) { Some(l) } else { mended(l) } })
         .or_else(|| mended(moved(false, false)))
-        .or_else(|| mended(zc_core::resolve_needles(&apart())?));
+        .or_else(|| mended(zc_core::resolve_needles(&apart())?))
+        // веер игл нулевой высоты вдоль сгиба. Только здесь, у переноса целого
+        // тела, а не свечой лестницы: у неудачной попытки соединить копию
+        // загибы — признак беды, и без них сошло тело без 1235 мм³ (shelf
+        // --wide 1300002)
+        .or_else(|| mended(zc_core::drop_fold_fans(&moved(false, false))?));
     r.or_else(|| best.filter(|b| b.0 < score(&d.mesh)).map(|b| b.1))
 }
 
@@ -2811,7 +2816,8 @@ fn lay_flat(d: &mut Doc, a: &Json) -> Result<Json, String> {
         bx.add([v[0] as f64, v[1] as f64, v[2] as f64]);
     }
     let c = bx.center();
-    let q = crate::solids::quat_between(n, [0.0, 0.0, -1.0]);
+    // layFlatMatrix нормирует ещё раз — последний бит поворота от этого зависит
+    let q = crate::solids::quat_between(crate::solids::normalize(n), [0.0, 0.0, -1.0]);
     let m = crate::xform::about(c, &crate::xform::rotation_quat(q[0], q[1], q[2], q[3]));
     let mut min_z = f64::INFINITY;
     // детали лежат на столе вместе с телом: низ — по всем
@@ -3215,6 +3221,11 @@ fn extrude_looks_clean(d: &Doc, snap: &[f32], applied: f64, area: f64) -> bool {
     (got - want).abs() < 0.5f64.max(applied.abs() * area * 0.002)
 }
 
+/// Больше треугольников — поднятие грани считается без булевой (PAD_MAX во
+/// вкладке). Порог 80 000 остался от BSP: на теле с копиями грань проходила
+/// сквозь соседнюю копию, и 11 580 мм³ материала оказывались внутри дважды, а
+/// следующая копия давала 400 загибов (final --wide 8500000000006)
+const PAD_MAX: usize = 400_000;
 fn extrude_face(d: &mut Doc, a: &Json) -> Result<Json, String> {
     use crate::face;
     let dist = num(a.get("distance"));
@@ -3458,7 +3469,7 @@ fn extrude_face(d: &mut Doc, a: &Json) -> Result<Json, String> {
             let mut padded = false;
             let ntri = d.mesh.len() / 9;
             let big = ntri > 6000;
-            if ntri <= 80000 {
+            if ntri <= PAD_MAX {
                 let before = d.mesh.clone();
                 // Дно кармана: стенки призмы ложились ровно на стенки кармана,
                 // и булева оставляла плёнку (загибы, final --seed 2 --first 6
@@ -7647,6 +7658,47 @@ mod tests {
             exec(&mut d, t, &Json::parse(a).unwrap()).unwrap();
             assert_eq!((tears(&d.mesh), zc_core::fold_kinds(&d.mesh).0), (0, 0), "{t}");
         }
+    }
+    #[test]
+    fn a_face_pulled_through_a_copy_joins_it_on_a_big_body() {
+        // тело с копией — 115 тысяч треугольников: дно вытягивалось сквозь
+        // копию без булевой, 11 580 мм³ были внутри дважды, и следующая копия
+        // давала 400 загибов (final --wide 8500000000006)
+        let path = format!("{}/tests/fixtures/bench_final.3mf", env!("CARGO_MANIFEST_DIR")).replace('\\', "/");
+        let mut d = Doc::empty(0);
+        import_3mf(&mut d, &Json::parse(&format!(r#"{{"path":"{}"}}"#, path)).unwrap()).unwrap();
+        for (t, a) in [
+            ("transform_body", r#"{"move": [2.64, 4.16, -2.67], "copies": 1}"#),
+            ("extrude_face", r#"{"point": [7.3509, 161.6761, 0.0], "normal": [0.0, 0.0, -1.0], "distance": 1.88}"#),
+            ("transform_body", r#"{"move": [-3.88, -1.41, -1.75], "copies": 1}"#),
+        ] {
+            let v0 = mesh_volume(&d.mesh);
+            exec(&mut d, t, &Json::parse(a).unwrap()).unwrap();
+            assert_eq!((tears(&d.mesh), zc_core::fold_kinds(&d.mesh).0), (0, 0), "{t}");
+            // без булевой прибавлялось 25 700
+            if t == "extrude_face" {
+                let dv = mesh_volume(&d.mesh) - v0;
+                assert!(dv > 14000.0 && dv < 16000.0, "{dv}");
+            }
+        }
+    }
+    #[test]
+    fn lay_flat_drops_a_fan_of_flat_needles_on_a_crease() {
+        // cut_through оставил вдоль сгиба веер игл нулевой высоты, поворот
+        // положил две навстречу (cylinder --wide 8360000000018)
+        let mut d = Doc::empty(0);
+        for (t, a) in [
+            ("new_shape", r#"{"shape": "cylinder", "size": 40}"#),
+            ("lay_flat", r#"{"point": [32.596, 35.4981, 0.042], "normal": [0.6593, 0.7518, 0.0]}"#),
+            ("add_hole", r#"{"point": [28.357, 35.4329, 39.5741], "normal": [-0.0981, 0.0861, 0.9914], "diameter": 2.4, "depth": 5.5}"#),
+            ("cut_through", r#"{"point": [26.2574, 14.5205, 1.8009], "normal": [0.2877, -0.2523, -0.9239]}"#),
+            ("lay_flat", r#"{"point": [9.108, 3.2426, 9.6348], "normal": [0.6946, -0.6092, 0.3827]}"#),
+        ] {
+            exec(&mut d, t, &Json::parse(a).unwrap()).unwrap();
+        }
+        assert_eq!((tears(&d.mesh), zc_core::fold_kinds(&d.mesh).0), (0, 0));
+        let v = mesh_volume(&d.mesh);
+        assert!((v - 45921.59).abs() < 0.05, "{v}");
     }
     #[test]
     fn a_mirror_tries_the_shifted_plane_before_rejoining() {

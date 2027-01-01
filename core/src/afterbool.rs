@@ -83,6 +83,22 @@ pub fn resolve_needles(arr: &[f32]) -> Option<Vec<f32>> {
 /// треугольник нулевой площади, 3 открытых ребра; `resolve_needles` её не
 /// брал (режет соседа, а соседи тут — такие же иглы). `None` — игл у дыр нет
 pub fn drop_hole_needles(arr: &[f32]) -> Option<Vec<f32>> {
+    drop_needles(arr, None)
+}
+
+/// Веер игл нулевой высоты вдоль сгиба: в замкнутом теле, направления у игл
+/// случайные, и поворот кладёт пару навстречу — загиб (cylinder --wide
+/// 83600000 --first 18, `lay_flat` после `cut_through`). Уходят иглы загиба
+/// и все связанные с ними, сосед режется Т-стыком (`heal_tj_loop`). `None` —
+/// в загибах нет игл
+pub fn drop_fold_fans(arr: &[f32]) -> Option<Vec<f32>> {
+    let only = fold_tris(arr);
+    let r = drop_needles(arr, Some(&only))?;
+    Some(crate::heal_tj_loop(&r, 42).unwrap_or(r))
+}
+
+/// `seeds` — с каких игл начинать; None — с игл у открытых рёбер
+fn drop_needles(arr: &[f32], seeds: Option<&[bool]>) -> Option<Vec<f32>> {
     let n = arr.len() / 9;
     let pt = |t: usize, j: usize| -> [f64; 3] { let o = t * 9 + j * 3; [arr[o] as f64, arr[o + 1] as f64, arr[o + 2] as f64] };
     let mut id: FxMap<(i64, i64, i64), u32> = FxMap::default();
@@ -125,7 +141,7 @@ pub fn drop_hole_needles(arr: &[f32]) -> Option<Vec<f32>> {
     let mut gone = vec![false; n];
     let mut stack: Vec<usize> = Vec::new();
     for t in 0..n {
-        if needle(t) && (0..3).any(|e| { let (x, y) = (vid[t][e], vid[t][(e + 1) % 3]); x != y && cnt.get(&ek(x, y)) == Some(&1) }) {
+        if needle(t) && seeds.map_or_else(|| (0..3).any(|e| { let (x, y) = (vid[t][e], vid[t][(e + 1) % 3]); x != y && cnt.get(&ek(x, y)) == Some(&1) }), |s| s[t]) {
             gone[t] = true;
             stack.push(t);
         }

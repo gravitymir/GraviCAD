@@ -1237,6 +1237,17 @@ CHAINS = [
      ('mirror_body', {'plane_point': [25.3703, 232.0256, 25.1], 'plane_normal': [0, 0, -1], 'mode': 'join'}),
      ('transform_body', {'rotate': {'axis': [0, 0, 1], 'angle': 30}}),
      ('transform_body', {'move': [-0.67, 0.62, -2.48], 'copies': 1})],
+    # грань вытянута сквозь копию на теле в 115 тысяч треугольников; --wide final 8500000000006
+    [('import_3mf', {'path': 'tests/fixtures/bench_final.3mf'}),
+     ('transform_body', {'move': [2.64, 4.16, -2.67], 'copies': 1}),
+     ('extrude_face', {'point': [7.3509, 161.6761, 0.0], 'normal': [0.0, 0.0, -1.0], 'distance': 1.88}),
+     ('transform_body', {'move': [-3.88, -1.41, -1.75], 'copies': 1})],
+    # веер игл нулевой высоты вдоль сгиба: поворот давал загиб; --wide cylinder 8360000000018
+    [('new_shape', {'shape': 'cylinder', 'size': 40}),
+     ('lay_flat', {'point': [32.596, 35.4981, 0.042], 'normal': [0.6593, 0.7518, 0.0]}),
+     ('add_hole', {'point': [28.357, 35.4329, 39.5741], 'normal': [-0.0981, 0.0861, 0.9914], 'diameter': 2.4, 'depth': 5.5}),
+     ('cut_through', {'point': [26.2574, 14.5205, 1.8009], 'normal': [0.2877, -0.2523, -0.9239]}),
+     ('lay_flat', {'point': [9.108, 3.2426, 9.6348], 'normal': [0.6946, -0.6092, 0.3827]})],
     # зеркало: сдвиг плоскости раньше соединения заново; --wide final 8070000000006
     [('import_3mf', {'path': 'tests/fixtures/bench_final.3mf'}),
      ('add_hole', {'point': [1.0478, 41.9522, 68.0522], 'normal': [-0.7071, -0.7071, 0.0], 'diameter': 5.7, 'depth': 4.8}),

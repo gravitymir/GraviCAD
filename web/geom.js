@@ -4253,6 +4253,9 @@ function movedWhole(pos, M){
   if(mended(raw)) return true;
   const cut = geomRustOn() ? geomCoreRun('zc_resolve_needles', ap) : null;
   if(cut && mended(cut)) return true;
+  // веер игл нулевой высоты вдоль сгиба: только здесь, не свечой лестницы (см. doc.rs)
+  const fan = geomRustOn() ? geomCoreRun('zc_drop_fold_fans', raw) : null;
+  if(fan && mended(fan)) return true;
   // целого не вышло — лучшее из починенных, если оно лучше нынешнего
   if(!best) return false;
   setMeshFromArray(now);
