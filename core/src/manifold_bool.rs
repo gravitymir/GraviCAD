@@ -1105,9 +1105,14 @@ pub fn manifold_boolean(a: &[f64], b: &[f64], op: Op) -> Option<Vec<f32>> {
 
 /// Независимая проверка объединения: сквозь тела пускаются RAYS² лучей вдоль
 /// z, и длина материала на каждом сравнивается у входов (внутри хоть одного)
-/// и у итога. Ответ — на скольких лучах они разошлись больше 0.05 мм.
+/// и у итога. Ответ — на скольких лучах они разошлись больше RAY_TOL.
+/// Вдоль почти отвесной стенки луч расходится на десятки мм и от сдвига
+/// копии на микрон (shelf --wide 1300002: «1235 мм³» при отклонении меньше
+/// 0.01 мм), поэтому середина расхождения должна ещё и отстоять от
+/// поверхности входов или итога дальше RAY_TOL.
 /// Объёму самого итога верить нельзя: boolmesh изредка отдаёт замкнутое тело
 /// без дыр и загибов, но без куска (plate --wide 10900004: 384 мм³)
+const RAY_TOL: f64 = 0.05;
 pub fn union_ray_misses(parts: &[f64], out: &[f64]) -> usize {
     const RAYS: usize = 96;
     let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
@@ -1127,14 +1132,14 @@ pub fn union_ray_misses(parts: &[f64], out: &[f64]) -> usize {
         let h = |k: usize| (k as f64 * 0.6180339887498949).fract() * 0.8 + 0.1;
         [lo[0] + (i as f64 + h(i * 131 + j * 17 + 3)) * st[0], lo[1] + (j as f64 + h(i * 29 + j * 211 + 7)) * st[1]]
     };
-    let lens = |m: &[f64]| -> Vec<f64> {
+    let cell = |x: f64, i: usize| (((x - lo[i]) / st[i]).floor().max(0.0) as usize).min(RAYS - 1);
+    let spans = |m: &[f64]| -> Vec<Vec<[f64; 2]>> {
         let mut hits: Vec<Vec<(f64, i32)>> = vec![Vec::new(); RAYS * RAYS];
         for t in m.chunks_exact(9) {
             let area = (t[3] - t[0]) * (t[7] - t[1]) - (t[4] - t[1]) * (t[6] - t[0]);
             if area == 0.0 {
                 continue;
             }
-            let cell = |x: f64, i: usize| (((x - lo[i]) / st[i]).floor().max(0.0) as usize).min(RAYS - 1);
             let (x0, x1) = (t[0].min(t[3]).min(t[6]), t[0].max(t[3]).max(t[6]));
             let (y0, y1) = (t[1].min(t[4]).min(t[7]), t[1].max(t[4]).max(t[7]));
             for i in cell(x0, 0)..=cell(x1, 0) {
@@ -1150,19 +1155,90 @@ pub fn union_ray_misses(parts: &[f64], out: &[f64]) -> usize {
         }
         hits.iter_mut().map(|h| {
             h.sort_by(|a, b| a.0.total_cmp(&b.0));
-            let (mut w, mut from, mut len) = (0, 0.0, 0.0);
+            let (mut w, mut from, mut out) = (0, 0.0, Vec::new());
             for &(z, d) in h.iter() {
                 if w <= 0 && w + d > 0 {
                     from = z;
                 } else if w > 0 && w + d <= 0 {
-                    len += z - from;
+                    out.push([from, z]);
                 }
                 w += d;
             }
-            len
+            out
         }).collect()
     };
-    lens(parts).iter().zip(lens(out)).filter(|(a, b)| (*a - b).abs() > 0.05).count()
+    let len = |s: &[[f64; 2]]| s.iter().map(|s| s[1] - s[0]).sum::<f64>();
+    let minus = |u: &[[f64; 2]], s: &[[f64; 2]], to: &mut Vec<f64>| {
+        for &[a, b] in u {
+            let mut x = a;
+            for &[c, d] in s.iter().chain(&[[b, b]]) {
+                if c.min(b) - x > RAY_TOL {
+                    to.push((x + c.min(b)) / 2.0);
+                }
+                x = x.max(d);
+            }
+        }
+    };
+    let mut apart: Vec<(usize, [f64; 3], [bool; 2])> = Vec::new();
+    let mut of: Vec<Vec<usize>> = vec![Vec::new(); RAYS * RAYS];
+    for (k, (a, b)) in spans(parts).iter().zip(spans(out)).enumerate() {
+        if (len(a) - len(&b)).abs() > RAY_TOL {
+            let mut zs = Vec::new();
+            minus(a, &b, &mut zs);
+            minus(&b, a, &mut zs);
+            let [x, y] = at(k / RAYS, k % RAYS);
+            for z in zs {
+                of[k].push(apart.len());
+                apart.push((k, [x, y, z], [false; 2]));
+            }
+        }
+    }
+    if apart.is_empty() {
+        return 0;
+    }
+    for (side, m) in [parts, out].into_iter().enumerate() {
+        for t in m.chunks_exact(9) {
+            let t = [[t[0], t[1], t[2]], [t[3], t[4], t[5]], [t[6], t[7], t[8]]];
+            let r = [0, 1, 2].map(|i| [t[0][i].min(t[1][i]).min(t[2][i]) - RAY_TOL, t[0][i].max(t[1][i]).max(t[2][i]) + RAY_TOL]);
+            for i in cell(r[0][0], 0)..=cell(r[0][1], 0) {
+                for j in cell(r[1][0], 1)..=cell(r[1][1], 1) {
+                    for &n in &of[i * RAYS + j] {
+                        let (_, p, near) = &mut apart[n];
+                        if !near[side] && (0..3).all(|i| p[i] >= r[i][0] && p[i] <= r[i][1]) {
+                            near[side] = tri_dist2(*p, &t) <= RAY_TOL * RAY_TOL;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    of.iter().filter(|l| l.iter().any(|&n| apart[n].2 != [true; 2])).count()
+}
+
+/// квадрат расстояния от точки до треугольника
+fn tri_dist2(p: [f64; 3], t: &[[f64; 3]; 3]) -> f64 {
+    let sub = |a: [f64; 3], b: [f64; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+    let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let seg = |a: [f64; 3], b: [f64; 3]| {
+        let (d, w) = (sub(b, a), sub(p, a));
+        let l = dot(d, d);
+        let k = if l > 0.0 { (dot(w, d) / l).clamp(0.0, 1.0) } else { 0.0 };
+        let e = [w[0] - d[0] * k, w[1] - d[1] * k, w[2] - d[2] * k];
+        dot(e, e)
+    };
+    let edge = seg(t[0], t[1]).min(seg(t[1], t[2])).min(seg(t[2], t[0]));
+    let (u, v, w) = (sub(t[1], t[0]), sub(t[2], t[0]), sub(p, t[0]));
+    let (uu, uv, vv, wu, wv) = (dot(u, u), dot(u, v), dot(v, v), dot(w, u), dot(w, v));
+    let den = uu * vv - uv * uv;
+    if !(den > 0.0) {
+        return edge;
+    }
+    let (a, b) = ((vv * wu - uv * wv) / den, (uu * wv - uv * wu) / den);
+    if a < 0.0 || b < 0.0 || a + b > 1.0 {
+        return edge;
+    }
+    let e = [w[0] - u[0] * a - v[0] * b, w[1] - u[1] * a - v[1] * b, w[2] - u[2] * a - v[2] * b];
+    edge.min(dot(e, e))
 }
 
 thread_local! {
@@ -1470,6 +1546,22 @@ mod tests {
 
     /// вершины ближе микрона: у тела ключи 0.001 разные, у сдвинутой копии
     /// совпали бы — связи берутся с тела, и boolmesh не отказывает
+    // почти отвесная стенка: луч вдоль неё расходится на миллиметры и от
+    // сдвига на микрон, а кусок толщиной 0.2 мм — настоящая потеря
+    #[test]
+    fn a_shift_by_microns_is_not_a_lost_piece() {
+        let slab = |dx: f64, cut: f64| -> Vec<f64> {
+            let p = |i: usize| {
+                let (x, y, z) = ((i & 1) as f64, (i >> 1 & 1) as f64, (i >> 2 & 1) as f64);
+                [x * (20.0 - cut) + z * 0.5 + dx, y * 30.0, z * 50.0]
+            };
+            [[0, 2, 1], [1, 2, 3], [4, 5, 6], [5, 7, 6], [0, 1, 4], [1, 5, 4], [2, 6, 3], [3, 6, 7], [0, 4, 2], [2, 4, 6], [1, 3, 5], [3, 7, 5]]
+                .iter().flatten().flat_map(|&i| p(i)).collect()
+        };
+        assert_eq!(union_ray_misses(&slab(0.0, 0.0), &slab(0.005, 0.0)), 0);
+        assert!(union_ray_misses(&slab(0.0, 0.0), &slab(0.0, 0.2)) > 20);
+    }
+
     #[test]
     fn a_copy_keeps_the_topology_of_its_body() {
         let slab: Vec<f64> = cube(0.0, 0.0, 0.0, 10.0).chunks_exact(3).flat_map(|p| [if p[0] > 0.0 { 0.0009 } else { 0.0004 }, p[1], p[2]]).collect();
