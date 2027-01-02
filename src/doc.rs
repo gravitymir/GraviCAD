@@ -2084,7 +2084,11 @@ fn moved_whole(pos: &[f32], m: &crate::xform::M4, d: &Doc) -> Option<Vec<f32>> {
         // тела, а не свечой лестницы: у неудачной попытки соединить копию
         // загибы — признак беды, и без них сошло тело без 1235 мм³ (shelf
         // --wide 1300002)
-        .or_else(|| mended(zc_core::drop_fold_fans(&moved(false, false))?));
+        .or_else(|| mended(zc_core::drop_fold_fans(&moved(false, false))?))
+        // веер игл тоньше микрона на плоской грани: на сетке 0.001 мм они
+        // схлопываются, и лечилки его зашивают (shelf --wide 90400000
+        // --first 10)
+        .or_else(|| mended(moved(true, true)));
     r.or_else(|| best.filter(|b| b.0 < score(&d.mesh)).map(|b| b.1))
 }
 

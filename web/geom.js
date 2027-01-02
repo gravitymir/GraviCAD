@@ -4220,7 +4220,7 @@ const APART = [[0, 0, 0], [1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1
 function movedWhole(pos, M){
   const flip = M.determinant() < 0, v = new THREE.Vector3(), one = new Map();
   const now = mesh.geometry.attributes.position.array;
-  let raw = null, best = null;
+  let raw = null, grid = null, best = null;
   for(let o=0;o<pos.length;o+=3){
     const k = keyOf(pos[o], pos[o+1], pos[o+2]);
     if(!one.has(k)) one.set(k, o);
@@ -4235,6 +4235,7 @@ function movedWhole(pos, M){
       out[i++] = f(v.x); out[i++] = f(v.y); out[i++] = f(v.z);
     }
     if(!raw) raw = out.slice();
+    if(round) grid = out.slice();
     setMeshFromArray(out);
     if(openEdgeCount() + nonManifoldEdgeCount() === 0 && foldKinds(out)[0] === 0) return true;
   }
@@ -4282,6 +4283,8 @@ function movedWhole(pos, M){
   // веер игл нулевой высоты вдоль сгиба: только здесь, не свечой лестницы (см. doc.rs)
   const fan = geomRustOn() ? geomCoreRun('zc_drop_fold_fans', raw) : null;
   if(fan && mended(fan)) return true;
+  // веер игл тоньше микрона на плоской грани: на сетке 0.001 мм схлопывается
+  if(mended(grid)) return true;
   // целого не вышло — лучшее из починенных, если оно лучше нынешнего
   if(!best) return false;
   setMeshFromArray(now);

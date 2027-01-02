@@ -1241,6 +1241,12 @@ CHAINS = [
     [('import_3mf', {'path': 'tests/fixtures/bench_plate.3mf'}),
      ('pattern_body', {'axis_point': [1.6487, 156.1519, 0.6], 'axis': [0, 1, 0], 'count': 5, 'angle': 150}),
      ('mirror_body', {'plane_point': [-14.7214, 103.0506, -8.1584], 'plane_normal': [0, 1, 0], 'mode': 'join'})],
+    # веер игл тоньше микрона на плоской грани: поворот давал загибы; --wide shelf 9040000000010
+    [('import_3mf', {'path': 'tests/fixtures/bench_shelf.3mf'}),
+     ('pattern_body', {'axis_point': [47.9462, 76.133, 0.0], 'axis': [0, 1, 0], 'count': 3, 'angle': 360}),
+     ('cut_plane', {'point': [2.0, 53.9003, 6.4458], 'normal': [0, -1, 0]}),
+     ('pattern_body', {'axis_point': [49.8209, 67.6745, -3.247], 'axis': [0, 1, 0], 'count': 2, 'angle': 360}),
+     ('lay_flat', {'point': [-6.8574, 174.3905, -9.8926], 'normal': [0.7071, 0.0, -0.7071]})],
     # кончик лезвия копии торчит из-под тела; --wide gear 8950000000019, final 8970000000008
     [('new_shape', {'shape': 'gear'}),
      ('pattern_body', {'axis_point': [14.5664, 26.8062, 0.0], 'axis': [0, 0, 1], 'count': 4, 'angle': 150}),
